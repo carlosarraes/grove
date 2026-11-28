@@ -118,7 +118,9 @@ impl Machine {
                   `release` and `clean` accept instance names as `grove ls` shows them, or worktree paths: \
                   `grove status feature_branch`. `release` frees stopped instances' port blocks \
                   (`grove release --stopped`, then `--yes`); a full range makes `up` take the block \
-                  of the stopped instance idle longest. `--worktree` is an alias for the positional \
+                  of the stopped instance idle longest. `health` warns when a shared Mongo nears \
+                  its file-descriptor limit; containers grove starts cap their log at 100m x 3. \
+                  `--worktree` is an alias for the positional \
                   target on `ls`, `status` and `gate`; it is repeatable on `prune` and `clean`."
 )]
 struct Cli {
@@ -132,7 +134,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Render config, start missing shared containers with nofile=64000, start services
+    /// Render config, start missing shared containers with nofile=64000 and a capped log, start services
     Up {
         /// Internal worker for the per-run log supervisor.
         #[arg(long, hide = true)]

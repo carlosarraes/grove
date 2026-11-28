@@ -5,7 +5,7 @@
 //! reason from. Every FAIL carries the command that fixes it, the way `doctor` does.
 
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -24,6 +24,7 @@ pub fn check(cwd: &Path) -> Result<Vec<Verdict>> {
     let entries = crate::instance::registry()?.list()?;
     let now = registry::now();
     let mut verdicts = listeners(&entries);
+    verdicts.extend(mongo_fds(&entries));
     verdicts.push(orphans(&entries));
     verdicts.push(port_blocks(&entries));
     verdicts.push(disk(cwd, &entries));
@@ -342,6 +343,75 @@ fn listener(port: u16) -> Option<Listener> {
         command: full_command.chars().take(60).collect(),
         full_command,
     })
+}
+
+/// What frees descriptors on a shared mongod, in the order to try them.
+const FD_CURE: &str = "`grove prune` drops the databases of orphaned instances (worktree gone); `grove release --stopped` (dry run, then `--yes`) frees stopped instances' ports and keeps their data; `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs";
+
+/// The shared mongod keeps a few files open per collection and index of every database
+/// it holds, and WiredTiger panics, taking the container down, on the first open past
+/// the limit. Nothing else warns before that.
+fn mongo_fds(entries: &[Entry]) -> Vec<Verdict> {
+    let names: BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.db_resource.as_ref())
+        .map(|db| db.name.as_str())
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let usage = crate::resource::fd_usage(name)?;
+            let holders: Vec<&Entry> = entries
+                .iter()
+                .filter(|e| {
+                    e.db_name.is_some() && e.db_resource.as_ref().is_some_and(|db| db.name == name)
+                })
+                .collect();
+            let orphaned = holders.iter().filter(|e| e.is_orphaned()).count();
+            let stopped = holders
+                .iter()
+                .filter(|e| !e.is_orphaned() && !e.is_running())
+                .count();
+            Some(fd_verdict(name, usage.open, usage.limit, orphaned, stopped))
+        })
+        .collect()
+}
+
+fn fd_verdict(name: &str, open: u64, limit: u64, orphaned: usize, stopped: usize) -> Verdict {
+    let at_least = |percent: u64| open.saturating_mul(100) >= limit.saturating_mul(percent);
+    let what = format!(
+        "datastore {name}: {} of {} fds open ({}%)",
+        grouped(open),
+        grouped(limit),
+        open.saturating_mul(100) / limit.max(1)
+    );
+    if !at_least(50) {
+        return Verdict::Ok(what);
+    }
+    let what = format!(
+        "{what}; {orphaned} orphaned and {stopped} stopped instance{} hold databases on it, and mongod aborts on the first open past the limit",
+        if orphaned + stopped == 1 { "" } else { "s" }
+    );
+    if at_least(80) {
+        Verdict::Fail {
+            what,
+            fix: FD_CURE.to_string(),
+        }
+    } else {
+        Verdict::Warn(format!("{what} — {FD_CURE}"))
+    }
+}
+
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn orphans(entries: &[Entry]) -> Verdict {
@@ -878,13 +948,80 @@ pub fn json(verdicts: &[Verdict]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        ForwarderKind, Listener, PublishedContainer, forwarder_kind, forwarder_verdict,
-        parse_docker_ps, running_owner_line,
+        ForwarderKind, Listener, PublishedContainer, fd_verdict, forwarder_kind, forwarder_verdict,
+        grouped, parse_docker_ps, running_owner_line,
     };
     use crate::doctor::Verdict;
     use crate::registry::{DbResource, Entry};
     use std::collections::HashSet;
     use std::path::Path;
+
+    #[test]
+    fn mongo_fds_below_half_the_limit_are_one_ok_line() {
+        let verdict = fd_verdict("mongo", 49, 100, 3, 4);
+        assert!(
+            matches!(&verdict, Verdict::Ok(text) if text == "datastore mongo: 49 of 100 fds open (49%)"),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn mongo_fds_warn_from_half_the_limit() {
+        assert!(matches!(
+            fd_verdict("mongo", 50, 100, 0, 0),
+            Verdict::Warn(_)
+        ));
+        assert!(matches!(
+            fd_verdict("mongo", 79, 100, 0, 0),
+            Verdict::Warn(_)
+        ));
+        assert!(matches!(
+            fd_verdict("mongo", 31_999, 64_000, 0, 0),
+            Verdict::Ok(_)
+        ));
+        assert!(matches!(
+            fd_verdict("mongo", 32_000, 64_000, 0, 0),
+            Verdict::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn mongo_fds_fail_from_four_fifths_of_the_limit() {
+        assert!(matches!(
+            fd_verdict("mongo", 80, 100, 0, 0),
+            Verdict::Fail { .. }
+        ));
+        assert!(matches!(
+            fd_verdict("mongo", 51_199, 64_000, 0, 0),
+            Verdict::Warn(_)
+        ));
+        assert!(matches!(
+            fd_verdict("mongo", 51_200, 64_000, 0, 0),
+            Verdict::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn mongo_fd_warning_names_numbers_holders_and_fixes_in_order() {
+        let text = verdict_text(fd_verdict("mongo", 50_309, 64_000, 433, 650));
+        assert!(text.contains("50,309 of 64,000 fds open (78%)"), "{text}");
+        assert!(
+            text.contains("433 orphaned and 650 stopped instances hold databases"),
+            "{text}"
+        );
+        let prune = text.find("`grove prune`").expect("prune");
+        let release = text.find("`grove release --stopped`").expect("release");
+        let clean = text.find("`grove clean`").expect("clean");
+        assert!(prune < release && release < clean, "{text}");
+    }
+
+    #[test]
+    fn fd_counts_are_grouped_by_thousands() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(64_000), "64,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+    }
 
     #[test]
     fn memory_overrides_are_absent_unless_one_is_set() {

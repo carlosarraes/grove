@@ -82,7 +82,15 @@ pub fn check(instance: &Instance) -> Vec<Verdict> {
     }
 
     for declared in &instance.config.resources {
-        verdicts.push(check_resource(declared, resource::observe(declared)));
+        let observed = resource::observe(declared);
+        let uncapped = observed
+            .container
+            .as_ref()
+            .is_some_and(|container| container.log_uncapped());
+        verdicts.push(check_resource(declared, observed));
+        if uncapped {
+            verdicts.push(uncapped_log(declared));
+        }
     }
 
     for (name, port) in &instance.entry.ports {
@@ -214,6 +222,19 @@ fn check_resource(declared: &crate::config::Resource, observed: Observation) -> 
             ),
         }
     }
+}
+
+/// Informational: a log cap is a `docker run` option, so only a recreate adopts it, and
+/// recreating a datastore is the user's call.
+fn uncapped_log(declared: &crate::config::Resource) -> Verdict {
+    Verdict::Warn(format!(
+        "{}: container log is uncapped (json-file, no max-size); grove caps new containers at \
+         {} x {}; it takes effect on the next recreate (`docker rm` + `grove up`), which needs \
+         your decision",
+        declared.name,
+        resource::LOG_MAX_SIZE,
+        resource::LOG_MAX_FILE
+    ))
 }
 
 fn short_id(id: &str) -> String {

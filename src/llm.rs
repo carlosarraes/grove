@@ -42,8 +42,9 @@ VITE_PROXY_TARGET = "http://localhost:{{ port.backend }}"
 # One container shared by every instance. grove probes the port first and reuses
 # whatever already answers, so a Mongo from Docker, from a VM, or forwarded over SSH all
 # work without changing this block. Instances are isolated by database name.
-# Containers grove starts use --ulimit nofile=64000:64000. `args` below belong to
-# mongod and follow the image; they are not Docker flags.
+# Containers grove starts use --ulimit nofile=64000:64000 and cap their log at
+# 100m x 3. `args` below belong to mongod and follow the image; they are not Docker
+# flags.
 [[resource]]
 name = "mongo"
 kind = "docker-shared"
@@ -144,7 +145,7 @@ command, without needing to know the repository's variable names.
   [[resource]]       repeatable; a datastore shared across instances
   name               identifier
   kind               "docker-shared"; grove-started containers use
-                     --ulimit nofile=64000:64000
+                     --ulimit nofile=64000:64000 and a 100m x 3 log cap
   image              container image, used only if nothing answers on `port` already
   args               extra arguments to the container command, after the image
   port               port to probe, and to publish if grove starts it

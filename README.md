@@ -40,9 +40,10 @@ own database on a shared server.
 
 It is **not** a Docker wrapper. Your services run as ordinary processes on your machine.
 Docker appears only for an optional shared datastore, and only if one isn't already
-running. A container grove starts receives `nofile=64000:64000`; an existing container
-keeps its original launch configuration. Preserve any needed data before deliberately
-removing and recreating one to adopt the limit.
+running. A container grove starts receives `nofile=64000:64000` and a capped log
+(`--log-opt max-size=100m --log-opt max-file=3`); an existing container keeps its
+original launch configuration, and `grove doctor` says when its log is uncapped. Preserve
+any needed data before deliberately removing and recreating one to adopt the limits.
 
 ## Install
 
@@ -106,7 +107,7 @@ into = "backend/.env.local"
 CORS_ORIGINS = "http://{{ host.public }}:{{ port.frontend }}"
 DATABASE_NAME = "{{ db.name }}"
 
-# Containers grove starts receive nofile=64000:64000.
+# Containers grove starts receive nofile=64000:64000 and a 100m x 3 log cap.
 [[resource]]
 name = "mongo"
 kind = "docker-shared"
@@ -174,7 +175,7 @@ repo's own fixture or settings constructor.
 | `ls [--json]` | every instance on the machine, most neglected first, with its owner, how long since its last grove command, the machine's load and what each holds on disk |
 | `test-containers [--remove-stale]` | report stale Mongo testcontainers; recheck and remove only with the explicit flag |
 | `top [--all] [--json]` | CPU and memory per running instance — each service's process group, plus tests, agents and other processes running in its worktree — with uptime, last grove command, owner and branch; the footer names load and the heaviest programs outside every worktree. Read-only; `--all` adds stopped instances that still have tests or agents running |
-| `health [--json]` | everything on the machine that is costing someone — stray listeners, orphans, port-block pressure, idle instances, disk — each with the command that ends it |
+| `health [--json]` | everything on the machine that is costing someone — stray listeners, orphans, port-block pressure, shared Mongo file descriptors, idle instances, disk — each with the command that ends it |
 | `run -- <cmd>` | run a command with this instance's environment overlaid |
 | `logs [service] [--since-restart] [-n N]` | what a service printed |
 | `seed [--force]` | populate the datastore; markers follow the managed container incarnation, while `--force` rebuilds dirtied data |
@@ -487,6 +488,22 @@ Ordinary `grove health` reports available disk space and recorded instance usage
 but labels the store size as unmeasured. It does not recursively scan the store
 before it reports health findings.
 Ports held by colima, Docker Desktop, or other recognized container forwards are reported as forwards; health never suggests killing the forwarder process.
+
+The shared mongod keeps files open for every collection and index of every database it
+holds, including those of stopped and orphaned instances, and WiredTiger aborts the whole
+container on the first open past the limit. For each running grove-managed Mongo,
+`health` counts the open descriptors of its main process (`docker exec <container> sh -c
+'ls /proc/1/fd | wc -l'`, read-only) against the container's nofile soft limit, or the
+in-container `Max open files` when none was set. It warns at 50%, fails at 80%, and names
+how many orphaned and stopped instances hold databases there, with the fixes in order:
+`grove prune`, `grove release --stopped`, `grove clean`. If Docker does not answer
+within a few seconds, or the container is not Mongo, the check prints nothing.
+
+When a managed container dies while grove waits on it, the error carries its last 20 log
+lines and, when the last 500 name a known cause (file descriptors exhausted, disk full,
+out of memory, a fatal assertion), one `cause:` line above them. Exit 137 is reported as
+a kill (often out of memory); 134, and 133 from a mongod that logged `Got signal: 6`, as
+an abort.
 
 Each instance holds a 10-port block from its first `up` until its worktree is removed or the block is released; stopping it keeps the block so it returns on the same ports. When `up` finds no free block, it takes the block of the stopped instance idle the longest (no live services, no grove command for an hour), prints one line naming it, and carries on; that instance shows `stopped (no ports)` in `ls` and gets a new block on its next `up`. `health` warns once 80% of the blocks in the range are reserved and fails at 100%. Stopping instances frees nothing by itself: `grove release --stopped` (dry run, then `--yes`) frees the blocks of stopped instances while keeping their worktrees and data, `grove prune` releases blocks of orphaned instances, `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs and releases theirs, and `GROVE_PORT_RANGE=low-high` widens the range. When no stopped instance qualifies, the exhaustion error from `up` says the same, with counts of running, stopped and orphaned holders.
 

@@ -1209,6 +1209,39 @@ fn doctor_reports_a_healthy_managed_resource_identity_and_limit() {
     assert!(stdout.contains("nofile=64000:64000"), "{stdout}");
 }
 
+/// An existing container keeps its launch options, so doctor only names an uncapped log;
+/// recreating the datastore stays the user's decision, and doctor still passes.
+#[test]
+fn doctor_names_an_uncapped_container_log_without_failing() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = listener.local_addr().expect("address").port();
+    let cli = Cli::with_fake_docker(&resource_seed_config(port, "true"), "uncapped-log");
+    let inspect = &cli.docker.as_ref().expect("fake docker").inspect;
+    let with_log = |config: serde_json::Value| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(inspect).unwrap()).unwrap();
+        json[0]["HostConfig"]["LogConfig"] =
+            serde_json::json!({"Type": "json-file", "Config": config});
+        std::fs::write(inspect, json.to_string()).unwrap();
+    };
+    let wt = cli.worktree("feat_search");
+
+    with_log(serde_json::json!({}));
+    let output = cli.run(&wt, &["doctor"]).success();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    assert!(
+        stdout.contains("mongo: container log is uncapped (json-file, no max-size)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("`docker rm` + `grove up`"), "{stdout}");
+    assert!(stdout.contains("needs your decision"), "{stdout}");
+
+    with_log(serde_json::json!({"max-size": "100m", "max-file": "3"}));
+    let output = cli.run(&wt, &["doctor"]).success();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    assert!(!stdout.contains("log is uncapped"), "{stdout}");
+}
+
 #[test]
 fn doctor_warns_when_a_managed_resource_has_an_old_limit() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listen");

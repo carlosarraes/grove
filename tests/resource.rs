@@ -109,6 +109,31 @@ fn docker_flags_precede_the_image_and_container_arguments_follow_it() {
     assert!(image < repl, "{argv:?}");
 }
 
+/// An uncapped json-file log grew to 10 GB on a crash-looping mongod; every container
+/// grove creates rotates its own.
+#[test]
+fn started_containers_cap_their_log() {
+    let (_held, port) = an_unreachable_port();
+    let Decision::Start(argv) = resource::decide(&mongo(port)) else {
+        panic!("should start");
+    };
+
+    let image = argv
+        .iter()
+        .position(|a| a == "mongo:8.0.30")
+        .expect("image");
+    let options: Vec<&str> = argv
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--log-opt")
+        .map(|(i, _)| {
+            assert!(i < image, "{argv:?}");
+            argv[i + 1].as_str()
+        })
+        .collect();
+    assert_eq!(options, ["max-size=100m", "max-file=3"], "{argv:?}");
+}
+
 #[test]
 fn the_instance_database_name_is_reported_for_purging() {
     let command = resource::drop_database_command(&mongo(27017), "app_feat_search");

@@ -9,11 +9,16 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Resource;
 
 pub const NOFILE_LIMIT: u64 = 64_000;
+
+/// Docker's json-file driver keeps every line forever unless told otherwise; a mongod
+/// that crash-loops for weeks grows a log `docker logs` takes minutes to read.
+pub const LOG_MAX_SIZE: &str = "100m";
+pub const LOG_MAX_FILE: &str = "3";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerObservation {
@@ -24,6 +29,30 @@ pub struct ContainerObservation {
     pub image: Option<String>,
     pub cmd: Option<Vec<String>>,
     pub port_bindings: BTreeMap<String, Option<Vec<PortBinding>>>,
+    pub log: Option<LogConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogConfig {
+    pub driver: String,
+    pub max_size: Option<String>,
+}
+
+impl ContainerObservation {
+    /// The default json-file driver with no rotation. Unknown when inspect carries no
+    /// log config, which is not reported.
+    pub fn log_uncapped(&self) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|log| log.driver == "json-file" && log.max_size.is_none())
+    }
+
+    fn is_mongo(&self) -> bool {
+        self.image
+            .as_deref()
+            .is_some_and(|image| image.contains("mongo"))
+            || self.cmd.iter().flatten().any(|arg| arg.contains("mongod"))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -57,7 +86,11 @@ pub enum Decision {
 }
 
 pub fn container_name(resource: &Resource) -> String {
-    format!("grove-{}", resource.name)
+    container_name_of(&resource.name)
+}
+
+fn container_name_of(name: &str) -> String {
+    format!("grove-{name}")
 }
 
 pub fn decide(resource: &Resource) -> Decision {
@@ -72,6 +105,10 @@ pub fn decide(resource: &Resource) -> Decision {
         "-d".to_string(),
         "--ulimit".to_string(),
         format!("nofile={NOFILE_LIMIT}:{NOFILE_LIMIT}"),
+        "--log-opt".to_string(),
+        format!("max-size={LOG_MAX_SIZE}"),
+        "--log-opt".to_string(),
+        format!("max-file={LOG_MAX_FILE}"),
         "--name".to_string(),
         container_name(resource),
         "-p".to_string(),
@@ -293,54 +330,126 @@ fn run_init(resource: &Resource, id: &str, init: &str) -> Result<()> {
 /// lines leading to it, short enough to stay above the fold.
 const DEATH_LOG_LINES: usize = 20;
 
+/// How far back a dead container's log is searched for what killed it. The fassert
+/// backtrace alone runs to dozens of lines; the error that caused it sits above them.
+const DIAGNOSE_LOG_LINES: usize = 500;
+
+/// A wedged daemon must not hold the error that explains a death; past this the
+/// diagnosis is skipped.
+const DIAGNOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const FD_CAUSE: &str = "mongod ran out of file descriptors (WiredTiger panic). `grove health` \
+                        shows what the shared Mongo is holding; `grove prune` frees databases of \
+                        instances whose worktree is gone, `grove release --stopped` frees stopped \
+                        ones' ports.";
+const DISK_CAUSE: &str =
+    "mongod ran out of disk space (No space left on device); `grove health` shows free space";
+const OOM_CAUSE: &str = "the container ran out of memory; `grove health` shows memory and swap";
+const ASSERT_CAUSE: &str =
+    "mongod aborted on a fatal assertion; the lines above the backtrace name it";
+
+/// What a dead container's log says killed it, when it says so in words grove knows.
+pub fn diagnose(log: &str) -> Option<&'static str> {
+    let emfile = log.contains("Too many open files") || has_errno(log, "error_code\":24");
+    let enospc = log.contains("No space left on device");
+    if emfile || (log.contains("WT_PANIC") && !enospc) {
+        Some(FD_CAUSE)
+    } else if enospc {
+        Some(DISK_CAUSE)
+    } else if log.to_ascii_lowercase().contains("out of memory") {
+        Some(OOM_CAUSE)
+    } else if log.contains("Fatal assertion") || log.contains("Invariant failure") {
+        Some(ASSERT_CAUSE)
+    } else {
+        None
+    }
+}
+
+fn has_errno(log: &str, marker: &str) -> bool {
+    log.match_indices(marker).any(|(offset, _)| {
+        log.as_bytes()
+            .get(offset + marker.len())
+            .is_none_or(|byte| !byte.is_ascii_digit())
+    })
+}
+
+/// What the exit code alone says. mongod's fassert raises SIGABRT and Docker can report
+/// it as 133; only 137 is the kernel's kill, which is usually the OOM killer.
+pub fn exit_hint(code: i64, log: &str) -> &'static str {
+    match code {
+        137 => " (killed: often out of memory)",
+        134 => " (aborted)",
+        133 if log.contains("Got signal: 6") => " (aborted)",
+        _ => "",
+    }
+}
+
+/// Both of Docker's replayed streams, since which one a datastore logs to varies. An
+/// unclean stop can leave NUL padding in the json-file log; it is dropped.
+fn log_text(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .replace('\0', "")
+}
+
+fn log_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return "  (no output)".to_string();
+    }
+    lines[lines.len().saturating_sub(DEATH_LOG_LINES)..]
+        .iter()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The error for a managed container that stopped while grove waited on it, carrying its
 /// own last log lines. Under `up` the container is usually already restarted or removed by
 /// the time someone reads the error, and with it the only record of why.
 fn died(resource: &Resource, target: &str, code: i64, when: &str) -> String {
     let name = container_name(resource);
-    let killed = if code == 137 {
-        " (killed: often out of memory)"
-    } else {
-        ""
+    let recent = docker_output_within(
+        &[
+            "logs".to_string(),
+            "--tail".to_string(),
+            DIAGNOSE_LOG_LINES.to_string(),
+            target.to_string(),
+        ],
+        DIAGNOSE_TIMEOUT,
+    )
+    .filter(|out| out.status.success())
+    .map(|out| log_text(&out));
+    let tail = match &recent {
+        Some(text) => log_tail(text),
+        None => match docker_output_unmonitored(&[
+            "logs".to_string(),
+            "--tail".to_string(),
+            DEATH_LOG_LINES.to_string(),
+            target.to_string(),
+        ]) {
+            Ok(out) if out.status.success() => log_tail(&log_text(&out)),
+            Ok(out) => format!(
+                "  (docker logs failed: {})",
+                docker_error_message(
+                    &String::from_utf8_lossy(&out.stderr),
+                    &String::from_utf8_lossy(&out.stdout)
+                )
+            ),
+            Err(error) => format!("  (docker logs failed: {error:#})"),
+        },
     };
-    let tail = match docker_output_unmonitored(&[
-        "logs".to_string(),
-        "--tail".to_string(),
-        DEATH_LOG_LINES.to_string(),
-        target.to_string(),
-    ]) {
-        Ok(out) if out.status.success() => {
-            // Docker replays the container's stdout and stderr on its own two streams;
-            // which one a datastore logs to varies, so both are kept.
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(DEATH_LOG_LINES);
-            if lines.is_empty() {
-                "  (no output)".to_string()
-            } else {
-                lines[start..]
-                    .iter()
-                    .map(|line| format!("  {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-        }
-        Ok(out) => format!(
-            "  (docker logs failed: {})",
-            docker_error_message(
-                &String::from_utf8_lossy(&out.stderr),
-                &String::from_utf8_lossy(&out.stdout)
-            )
-        ),
-        Err(error) => format!("  (docker logs failed: {error:#})"),
-    };
+    let log = recent.as_deref().unwrap_or_default();
+    let hint = exit_hint(code, log);
+    let cause = diagnose(log)
+        .map(|cause| format!("cause: {cause}\n"))
+        .unwrap_or_default();
     format!(
-        "`{}` exited with code {code}{killed} {when}; last {DEATH_LOG_LINES} lines of container \
-         {name} (`docker logs --tail 50 {name}` for more):\n{tail}",
+        "`{}` exited with code {code}{hint} {when}; last {DEATH_LOG_LINES} lines of container \
+         {name} (`docker logs --tail 50 {name}` for more):\n{cause}{tail}",
         resource.name
     )
 }
@@ -678,6 +787,61 @@ pub fn drop_database_at(name: &str, port: u16, database: &str) -> Result<()> {
     )
 }
 
+/// Open descriptors of a managed Mongo container's main process against its soft limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdUsage {
+    pub open: u64,
+    pub limit: u64,
+}
+
+/// Each Docker call `health` makes for one datastore; a wedged daemon costs it this much
+/// per call, not a hang.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How many descriptors `grove-<name>`'s mongod holds, read-only. None, never an error,
+/// when the container is not a running Mongo or Docker does not answer in time: the
+/// caller then has nothing to report.
+pub fn fd_usage(name: &str) -> Option<FdUsage> {
+    let target = container_name_of(name);
+    let inspect = docker_output_within(&["inspect".to_string(), target.clone()], PROBE_TIMEOUT)
+        .filter(|out| out.status.success())?;
+    let container = parse_inspect(&String::from_utf8_lossy(&inspect.stdout)).ok()??;
+    if !container.running || !container.is_mongo() {
+        return None;
+    }
+    let exec = |script: &str| {
+        docker_output_within(
+            &[
+                "exec".to_string(),
+                target.clone(),
+                "sh".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+            ],
+            PROBE_TIMEOUT,
+        )
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let limit = match container.nofile {
+        Some((soft, _)) => soft,
+        None => max_open_files(&exec("cat /proc/1/limits")?)?,
+    };
+    let open = exec("ls /proc/1/fd | wc -l")?.trim().parse().ok()?;
+    (limit > 0).then_some(FdUsage { open, limit })
+}
+
+/// The soft "Max open files" from `/proc/<pid>/limits`; None when unlimited or absent.
+pub fn max_open_files(limits: &str) -> Option<u64> {
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// The last resource log lines, used only when doctor has already found the managed
 /// container unusable. Keeping this here means callers never learn Docker's argv shape.
 pub fn logs(resource: &Resource, lines: usize) -> Result<String> {
@@ -723,6 +887,16 @@ struct DockerHostConfig {
     ulimits: Option<Vec<DockerUlimit>>,
     #[serde(rename = "PortBindings", default)]
     port_bindings: Option<BTreeMap<String, Option<Vec<PortBinding>>>>,
+    #[serde(rename = "LogConfig", default)]
+    log_config: Option<DockerLogConfig>,
+}
+
+#[derive(Deserialize)]
+struct DockerLogConfig {
+    #[serde(rename = "Type")]
+    driver: String,
+    #[serde(rename = "Config", default)]
+    config: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -758,6 +932,10 @@ fn parse_inspect(json: &str) -> Result<Option<ContainerObservation>> {
             .and_then(|config| config.cmd.clone()),
         image: inspected.config.map(|config| config.image),
         port_bindings: inspected.host_config.port_bindings.unwrap_or_default(),
+        log: inspected.host_config.log_config.map(|log| LogConfig {
+            max_size: log.config.and_then(|mut config| config.remove("max-size")),
+            driver: log.driver,
+        }),
     }))
 }
 
@@ -788,6 +966,50 @@ fn docker_output_unmonitored(argv: &[String]) -> Result<std::process::Output> {
         .args(argv)
         .output()
         .context("running docker (is it installed and running?)")
+}
+
+/// `docker` with a deadline: None when it cannot start or runs past `timeout`, in which
+/// case it is killed. Both pipes are drained while it runs, so a long log cannot wedge
+/// the child on a full pipe.
+fn docker_output_within(argv: &[String], timeout: Duration) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(docker_program())
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take()?));
+    let stderr = drain(Box::new(child.stderr.take()?));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some(std::process::Output {
+        status,
+        stdout: stdout.join().ok()?,
+        stderr: stderr.join().ok()?,
+    })
 }
 
 fn docker(argv: &[String]) -> Result<String> {
@@ -821,7 +1043,10 @@ fn docker_error_message<'a>(stderr: &'a str, stdout: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{docker_error_message, ensure, is_mongo_already_initialized, parse_inspect};
+    use super::{
+        FdUsage, diagnose, docker_error_message, ensure, exit_hint, fd_usage,
+        is_mongo_already_initialized, max_open_files, parse_inspect,
+    };
     use crate::config::{Resource, ResourceKind};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
@@ -948,5 +1173,270 @@ mod tests {
         let found = parse_inspect(json).expect("inspect").expect("container");
 
         assert_eq!(found.nofile, None);
+    }
+
+    const EMFILE_DEATH: &str = r#"{"t":{"$date":"2026-11-28T03:17:02.114-03:00"},"s":"E","c":"ASSERT","id":4457000,"msg":"Assertion","attr":{"error":{"code":13538,"codeName":"Location13538","errmsg":"couldn't open [/proc/1/stat] Too many open files"}}}
+{"t":{"$date":"2026-11-28T03:17:02.115-03:00"},"s":"E","c":"WT","id":22435,"msg":"WiredTiger error message","attr":{"error":24,"message":{"msg":"__posix_directory_sync:256:/data/db/: directory-sync: open","error_str":"Too many open files","error_code":24}}}
+{"t":{"$date":"2026-11-28T03:17:02.116-03:00"},"s":"E","c":"WT","id":22435,"msg":"WiredTiger error message","attr":{"error":-31804,"message":"the process must exit and restart: WT_PANIC: WiredTiger library panic"}}
+{"t":{"$date":"2026-11-28T03:17:02.117-03:00"},"s":"F","c":"ASSERT","id":23089,"msg":"Fatal assertion","attr":{"msgid":50853,"file":"src/mongo/db/storage/wiredtiger/wiredtiger_util.cpp","line":832}}
+{"t":{"$date":"2026-11-28T03:17:02.118-03:00"},"s":"F","c":"CONTROL","id":6384300,"msg":"Writing fatal message","attr":{"message":"Got signal: 6 (Aborted).\n"}}
+"#;
+
+    #[test]
+    fn diagnoses_a_mongod_out_of_file_descriptors() {
+        let cause = diagnose(EMFILE_DEATH).expect("cause");
+        assert!(
+            cause.starts_with("mongod ran out of file descriptors"),
+            "{cause}"
+        );
+        assert!(cause.contains("`grove prune`"), "{cause}");
+        assert!(cause.contains("`grove release --stopped`"), "{cause}");
+        assert_eq!(exit_hint(133, EMFILE_DEATH), " (aborted)");
+    }
+
+    #[test]
+    fn each_file_descriptor_marker_alone_is_enough() {
+        for log in [
+            "open: Too many open files",
+            r#"{"error_code":24}"#,
+            "WT_PANIC: WiredTiger library panic",
+        ] {
+            assert!(
+                diagnose(log).is_some_and(|c| c.contains("file descriptors")),
+                "{log}"
+            );
+        }
+        assert_eq!(diagnose(r#"{"error_code":240}"#), None);
+    }
+
+    #[test]
+    fn a_full_disk_panic_is_not_called_a_descriptor_shortage() {
+        let log = "No space left on device\nWT_PANIC: WiredTiger library panic\nFatal assertion";
+        assert!(diagnose(log).is_some_and(|c| c.contains("disk space")));
+    }
+
+    #[test]
+    fn a_fatal_assertion_without_emfile_points_above_the_backtrace() {
+        for log in [
+            r#"{"s":"F","msg":"Fatal assertion","attr":{"msgid":28595}}"#,
+            r#"{"s":"F","msg":"Invariant failure","attr":{"expr":"x"}}"#,
+        ] {
+            assert_eq!(
+                diagnose(log),
+                Some("mongod aborted on a fatal assertion; the lines above the backtrace name it")
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelated_tail_names_no_cause_and_keeps_todays_hints() {
+        let log = "mongod log line 01\nWaiting for connections\nconnection accepted\n";
+        assert_eq!(diagnose(log), None);
+        assert_eq!(exit_hint(133, log), "");
+        assert_eq!(exit_hint(1, log), "");
+        assert_eq!(exit_hint(137, log), " (killed: often out of memory)");
+        assert_eq!(exit_hint(134, log), " (aborted)");
+        assert!(diagnose("tcmalloc: Out of memory").is_some_and(|c| c.contains("memory")));
+    }
+
+    #[test]
+    fn reads_the_soft_open_files_limit_from_proc_limits() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax open files            1048576              1048576              files     \n";
+        assert_eq!(max_open_files(limits), Some(1_048_576));
+        assert_eq!(
+            max_open_files(
+                "Max open files            unlimited            unlimited            files\n"
+            ),
+            None
+        );
+        assert_eq!(max_open_files(""), None);
+    }
+
+    #[test]
+    fn inspect_reads_the_log_config_when_present() {
+        let uncapped = r#"[{"Id":"a","State":{"Running":true,"ExitCode":0},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{}}}}]"#;
+        let capped = r#"[{"Id":"a","State":{"Running":true,"ExitCode":0},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-file":"3","max-size":"100m"}}}}]"#;
+        let other = r#"[{"Id":"a","State":{"Running":true,"ExitCode":0},"HostConfig":{"LogConfig":{"Type":"local","Config":{}}}}]"#;
+        let missing = r#"[{"Id":"a","State":{"Running":true,"ExitCode":0},"HostConfig":{}}]"#;
+
+        let read = |json| parse_inspect(json).unwrap().unwrap();
+        assert!(read(uncapped).log_uncapped());
+        let capped = read(capped);
+        assert!(!capped.log_uncapped());
+        assert_eq!(
+            capped.log.and_then(|log| log.max_size).as_deref(),
+            Some("100m")
+        );
+        assert!(!read(other).log_uncapped());
+        let missing = read(missing);
+        assert_eq!(missing.log, None);
+        assert!(!missing.log_uncapped());
+    }
+
+    /// Run `body` with `docker` replaced by a shell script whose `case "$1"` arms are
+    /// `arms`; every other subcommand fails.
+    fn with_fake_docker<T>(arms: &str, body: impl FnOnce() -> T) -> T {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let docker = root.path().join("docker");
+        std::fs::write(
+            &docker,
+            format!("#!/bin/sh\ncase \"$1\" in\n{arms}\n  *) exit 1 ;;\nesac\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let previous = std::env::var_os("GROVE_DOCKER");
+        unsafe { std::env::set_var("GROVE_DOCKER", &docker) };
+        let result = body();
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("GROVE_DOCKER", value),
+                None => std::env::remove_var("GROVE_DOCKER"),
+            }
+        }
+        result
+    }
+
+    fn inspect_arm(image: &str, running: bool, ulimits: &str) -> String {
+        format!(
+            "  inspect) printf '%s' '[{{\"Id\":\"c\",\"State\":{{\"Running\":{running},\"ExitCode\":0}},\"Config\":{{\"Image\":\"{image}\"}},\"HostConfig\":{{\"Ulimits\":{ulimits}}}}}]' ;;"
+        )
+    }
+
+    const FD_EXEC: &str = "  exec) case \"$5\" in\n    'ls /proc/1/fd | wc -l') echo '  50309' ;;\n    'cat /proc/1/limits') printf 'Max open files            1048576              1048576              files\\n' ;;\n    *) exit 1 ;;\n  esac ;;";
+
+    #[test]
+    fn fd_usage_counts_against_the_explicit_nofile() {
+        let arms = format!(
+            "{}\n{FD_EXEC}",
+            inspect_arm(
+                "mongo:8.0",
+                true,
+                r#"[{"Name":"nofile","Soft":64000,"Hard":64000}]"#
+            )
+        );
+        assert_eq!(
+            with_fake_docker(&arms, || fd_usage("mongo")),
+            Some(FdUsage {
+                open: 50_309,
+                limit: 64_000
+            })
+        );
+    }
+
+    #[test]
+    fn fd_usage_falls_back_to_the_in_container_limit() {
+        let arms = format!("{}\n{FD_EXEC}", inspect_arm("mongo:8.0", true, "[]"));
+        assert_eq!(
+            with_fake_docker(&arms, || fd_usage("mongo")),
+            Some(FdUsage {
+                open: 50_309,
+                limit: 1_048_576
+            })
+        );
+    }
+
+    #[test]
+    fn fd_usage_is_silent_when_it_cannot_tell() {
+        let nofile = r#"[{"Name":"nofile","Soft":64000,"Hard":64000}]"#;
+        let not_mongo = format!("{}\n{FD_EXEC}", inspect_arm("postgres:16", true, nofile));
+        let stopped = format!("{}\n{FD_EXEC}", inspect_arm("mongo:8.0", false, nofile));
+        let exec_fails = inspect_arm("mongo:8.0", true, nofile);
+        let no_limit = format!(
+            "{}\n  exec) [ \"$5\" = 'cat /proc/1/limits' ] && exit 1; echo 12 ;;",
+            inspect_arm("mongo:8.0", true, "[]")
+        );
+        for arms in [not_mongo, stopped, exec_fails, no_limit, String::new()] {
+            assert_eq!(
+                with_fake_docker(&arms, || fd_usage("mongo")),
+                None,
+                "{arms}"
+            );
+        }
+    }
+
+    #[test]
+    fn fd_usage_gives_up_on_a_wedged_docker() {
+        let began = std::time::Instant::now();
+        let found = with_fake_docker("  inspect) sleep 30 ;;", || fd_usage("mongo"));
+        assert_eq!(found, None);
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    fn mongo_resource() -> Resource {
+        Resource {
+            name: "mongo".to_string(),
+            kind: ResourceKind::DockerShared,
+            image: Some("mongo:8.0".to_string()),
+            args: Vec::new(),
+            port: 27017,
+            init: None,
+            db_name: None,
+        }
+    }
+
+    #[test]
+    fn a_death_names_its_cause_above_the_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let backtrace: String = (1..=30).map(|n| format!("  frame {n:02}\n")).collect();
+        let log = root.path().join("log");
+        std::fs::write(&log, format!("{EMFILE_DEATH}\0\0\0{backtrace}")).unwrap();
+        let arms = format!("  logs) cat '{}' >&2 ;;", log.display());
+
+        let message = with_fake_docker(&arms, || {
+            super::died(
+                &mongo_resource(),
+                "grove-mongo",
+                133,
+                "while grove up was waiting for its port",
+            )
+        });
+
+        let mut lines = message.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                "`mongo` exited with code 133 (aborted) while grove up was waiting for its port; last 20 lines of container grove-mongo (`docker logs --tail 50 grove-mongo` for more):"
+            )
+        );
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("cause: mongod ran out of file descriptors")),
+            "{message}"
+        );
+        assert_eq!(lines.next(), Some("    frame 11"), "{message}");
+        assert!(!message.contains('\0'));
+    }
+
+    #[test]
+    fn a_death_without_a_known_marker_keeps_todays_text() {
+        let arms = "  logs) printf 'line 1\\nline 2\\n' ;;";
+
+        let message = with_fake_docker(arms, || {
+            super::died(
+                &mongo_resource(),
+                "grove-mongo",
+                133,
+                "while grove up was waiting for its port",
+            )
+        });
+
+        assert_eq!(
+            message,
+            "`mongo` exited with code 133 while grove up was waiting for its port; last 20 lines of container grove-mongo (`docker logs --tail 50 grove-mongo` for more):\n  line 1\n  line 2"
+        );
+    }
+
+    #[test]
+    fn a_failing_diagnosis_falls_back_to_the_short_tail() {
+        let arms = "  logs) [ \"$3\" = 500 ] && exit 1; printf 'Too many open files\\n' ;;";
+
+        let message = with_fake_docker(arms, || {
+            super::died(&mongo_resource(), "grove-mongo", 133, "while waiting")
+        });
+
+        assert!(!message.contains("cause:"), "{message}");
+        assert!(message.ends_with("\n  Too many open files"), "{message}");
     }
 }

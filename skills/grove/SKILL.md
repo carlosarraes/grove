@@ -217,7 +217,8 @@ grove top
 ```
 
 `health` names what is costing someone — a listener no instance owns, orphaned or idle
-instances, a disk near full — and beside each FAIL the command that ends it; `--json` is
+instances, a shared Mongo near its file-descriptor limit, a disk near full — and beside
+each FAIL the command that ends it; `--json` is
 for a decision made in code. `ls` shows the instances themselves, and its footer reports
 load against core count and how many instances are up. `top` says which instance is
 spending the CPU — its services, and the tests and agents running in its worktree — and

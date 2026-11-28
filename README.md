@@ -496,7 +496,7 @@ container on the first open past the limit. For each running grove-managed Mongo
 'ls /proc/1/fd | wc -l'`, read-only) against the container's nofile soft limit, or the
 in-container `Max open files` when none was set. It warns at 50%, fails at 80%, and names
 how many orphaned and stopped instances hold databases there, with the fixes in order:
-`grove prune`, `grove release --stopped`, `grove clean`. If Docker does not answer
+`grove prune --purge` (plain `grove prune` keeps the databases), `grove clean`, then `grove prune --purge` again for what it orphaned; `grove release --stopped` frees only ports. If Docker does not answer
 within a few seconds, or the container is not Mongo, the check prints nothing.
 
 When a managed container dies while grove waits on it, the error carries its last 20 log

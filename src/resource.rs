@@ -339,9 +339,9 @@ const DIAGNOSE_LOG_LINES: usize = 500;
 const DIAGNOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const FD_CAUSE: &str = "mongod ran out of file descriptors (WiredTiger panic). `grove health` \
-                        shows what the shared Mongo is holding; `grove prune` frees databases of \
-                        instances whose worktree is gone, `grove release --stopped` frees stopped \
-                        ones' ports.";
+                        shows what the shared Mongo is holding; `grove prune --purge` (`--dry-run` \
+                        first) drops the databases of instances whose worktree is gone, plain \
+                        `grove prune` keeps them.";
 const DISK_CAUSE: &str =
     "mongod ran out of disk space (No space left on device); `grove health` shows free space";
 const OOM_CAUSE: &str = "the container ran out of memory; `grove health` shows memory and swap";
@@ -1189,8 +1189,7 @@ mod tests {
             cause.starts_with("mongod ran out of file descriptors"),
             "{cause}"
         );
-        assert!(cause.contains("`grove prune`"), "{cause}");
-        assert!(cause.contains("`grove release --stopped`"), "{cause}");
+        assert!(cause.contains("`grove prune --purge`"), "{cause}");
         assert_eq!(exit_hint(133, EMFILE_DEATH), " (aborted)");
     }
 

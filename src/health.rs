@@ -346,7 +346,7 @@ fn listener(port: u16) -> Option<Listener> {
 }
 
 /// What frees descriptors on a shared mongod, in the order to try them.
-const FD_CURE: &str = "`grove prune` drops the databases of orphaned instances (worktree gone); `grove release --stopped` (dry run, then `--yes`) frees stopped instances' ports and keeps their data; `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs";
+const FD_CURE: &str = "`grove prune --purge` (`--dry-run` first) drops the databases of orphaned instances (worktree gone); plain `grove prune` keeps them; `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs, which makes their instances orphans for the next `grove prune --purge`; `grove release --stopped` only frees ports and keeps the data, so it frees no descriptors";
 
 /// The shared mongod keeps a few files open per collection and index of every database
 /// it holds, and WiredTiger panics, taking the container down, on the first open past
@@ -1009,10 +1009,10 @@ mod tests {
             text.contains("433 orphaned and 650 stopped instances hold databases"),
             "{text}"
         );
-        let prune = text.find("`grove prune`").expect("prune");
-        let release = text.find("`grove release --stopped`").expect("release");
+        let prune = text.find("`grove prune --purge`").expect("prune");
         let clean = text.find("`grove clean`").expect("clean");
-        assert!(prune < release && release < clean, "{text}");
+        let release = text.find("`grove release --stopped`").expect("release");
+        assert!(prune < clean && clean < release, "{text}");
     }
 
     #[test]

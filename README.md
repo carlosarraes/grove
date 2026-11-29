@@ -40,7 +40,7 @@ own database on a shared server.
 
 It is **not** a Docker wrapper. Your services run as ordinary processes on your machine.
 Docker appears only for an optional shared datastore, and only if one isn't already
-running. A container grove starts receives `nofile=64000:64000` and a capped log
+running. A container grove starts receives `nofile=262144:262144` and a capped log
 (`--log-opt max-size=100m --log-opt max-file=3`); an existing container keeps its
 original launch configuration, and `grove doctor` says when its log is uncapped. Preserve
 any needed data before deliberately removing and recreating one to adopt the limits.
@@ -107,7 +107,7 @@ into = "backend/.env.local"
 CORS_ORIGINS = "http://{{ host.public }}:{{ port.frontend }}"
 DATABASE_NAME = "{{ db.name }}"
 
-# Containers grove starts receive nofile=64000:64000 and a 100m x 3 log cap.
+# Containers grove starts receive nofile=262144:262144 and a 100m x 3 log cap.
 [[resource]]
 name = "mongo"
 kind = "docker-shared"

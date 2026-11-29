@@ -78,7 +78,7 @@ fn the_documented_example_parses() {
 fn llm_reference_explains_the_container_limit_and_existing_container_boundary() {
     let reference = llm::reference();
 
-    assert!(reference.contains("nofile=64000:64000"), "{reference}");
+    assert!(reference.contains("nofile=262144:262144"), "{reference}");
     assert!(reference.contains("after the image"), "{reference}");
     assert!(reference.contains("preserve"), "{reference}");
     assert!(reference.contains("recreate"), "{reference}");

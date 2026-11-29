@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Resource;
 
-pub const NOFILE_LIMIT: u64 = 64_000;
+pub const NOFILE_LIMIT: u64 = 262_144;
 
 /// Docker's json-file driver keeps every line forever unless told otherwise; a mongod
 /// that crash-loops for weeks grows a log `docker logs` takes minutes to read.

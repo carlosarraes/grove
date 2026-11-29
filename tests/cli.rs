@@ -2,6 +2,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::Fixture;
+use grove::resource::NOFILE_LIMIT;
 use std::net::TcpListener;
 use std::path::Path;
 use tempfile::TempDir;
@@ -169,7 +170,7 @@ impl FakeDocker {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake docker");
         let fake = FakeDocker { program, inspect };
-        fake.set_container(id, true, 0, Some((64_000, 64_000)));
+        fake.set_container(id, true, 0, Some((NOFILE_LIMIT, NOFILE_LIMIT)));
         fake
     }
 
@@ -614,7 +615,10 @@ fn help_names_the_shared_container_open_file_limit() {
         .clone();
     let stdout = String::from_utf8_lossy(&out);
 
-    assert!(stdout.contains("nofile=64000"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("nofile={NOFILE_LIMIT}")),
+        "{stdout}"
+    );
     assert!(stdout.contains("environment overlaid"), "{stdout}");
     assert!(stdout.contains("resource recreation"), "{stdout}");
 }
@@ -654,7 +658,7 @@ fn setup_only_stores_and_links_dependencies_without_starting_services() {
         "setup-only-mongo",
         false,
         0,
-        Some((64_000, 64_000)),
+        Some((NOFILE_LIMIT, NOFILE_LIMIT)),
     );
     with_lockfile(&cli, "setup-only-lock\n");
     let first = cli.worktree("setup_first");
@@ -1206,7 +1210,10 @@ fn doctor_reports_a_healthy_managed_resource_identity_and_limit() {
     let stdout = String::from_utf8_lossy(&output.get_output().stdout);
 
     assert!(stdout.contains("healthy-cont"), "{stdout}");
-    assert!(stdout.contains("nofile=64000:64000"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("nofile={NOFILE_LIMIT}:{NOFILE_LIMIT}")),
+        "{stdout}"
+    );
 }
 
 /// An existing container keeps its launch options, so doctor only names an uncapped log;
@@ -1259,7 +1266,10 @@ fn doctor_warns_when_a_managed_resource_has_an_old_limit() {
     let stdout = String::from_utf8_lossy(&output.get_output().stdout);
 
     assert!(stdout.contains("warn"), "{stdout}");
-    assert!(stdout.contains("expected 64000:64000"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("expected {NOFILE_LIMIT}:{NOFILE_LIMIT}")),
+        "{stdout}"
+    );
     assert!(stdout.contains("observed 1024:1024"), "{stdout}");
 }
 
@@ -2177,7 +2187,7 @@ fn seed_marker_is_invalidated_when_a_managed_resource_is_recreated() {
         "mongo-generation-b",
         true,
         0,
-        Some((64_000, 64_000)),
+        Some((NOFILE_LIMIT, NOFILE_LIMIT)),
     );
     let output = cli.run(&wt, &["up"]).success();
     assert_eq!(
@@ -8552,7 +8562,7 @@ fn args_drift_fixture(listener: &TcpListener, args: &str, cmd: serde_json::Value
         "State": {"Running": true, "ExitCode": 0},
         "Config": {"Image": "mongo:8", "Cmd": cmd},
         "HostConfig": {
-            "Ulimits": [{"Name": "nofile", "Soft": 64000, "Hard": 64000}],
+            "Ulimits": [{"Name": "nofile", "Soft": NOFILE_LIMIT, "Hard": NOFILE_LIMIT}],
             "PortBindings": {format!("{port}/tcp"): [{"HostIp": "", "HostPort": port.to_string()}]}
         }
     }]);
@@ -8608,7 +8618,10 @@ fn matching_args_and_an_image_default_command_are_not_drift() {
         let stdout = String::from_utf8_lossy(&output.get_output().stdout);
 
         assert!(!stdout.contains("runs with args"), "{stdout}");
-        assert!(stdout.contains("nofile=64000:64000"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("nofile={NOFILE_LIMIT}:{NOFILE_LIMIT}")),
+            "{stdout}"
+        );
     }
 }
 

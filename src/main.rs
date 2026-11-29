@@ -134,7 +134,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Render config, start missing shared containers with nofile=64000 and a capped log, start services
+    /// Render config, start missing shared containers with nofile=262144 and a capped log, start services
     Up {
         /// Internal worker for the per-run log supervisor.
         #[arg(long, hide = true)]

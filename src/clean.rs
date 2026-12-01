@@ -73,7 +73,7 @@ pub fn run(
     }
     let mut candidates = BTreeMap::new();
     let mut states = BTreeMap::new();
-    let mut pr_cache = BTreeMap::new();
+    let mut pr_cache = PrCache::default();
     for root in &roots {
         let listing = git(root, &["worktree", "list", "--porcelain"])?;
         if !listing.status.success() {
@@ -89,17 +89,7 @@ pub fn run(
                 candidates.insert(tree.path.clone(), (root.clone(), tree.locked));
             }
         }
-        states.insert(
-            root.clone(),
-            lookup_prs(root, |repo| {
-                pr_cache
-                    .entry(repo.to_owned())
-                    .or_insert_with(|| github_prs(repo).map_err(|e| e.to_string()))
-                    .clone()
-                    .map_err(anyhow::Error::msg)
-            })
-            .map_err(|e| e.to_string()),
-        );
+        states.insert(root.clone(), pr_cache.for_root(root));
     }
     let processes = process_paths()?;
     let items: Vec<_> = candidates.iter().collect();
@@ -255,7 +245,7 @@ fn inspect(
     if path == root {
         return skip("primary worktree");
     }
-    if locked || (retain_lock && worktree_locked(root, path)?) {
+    if locked || (retain_lock && worktree_locked(path)?) {
         return skip("locked worktree");
     }
     if std::env::var_os("HOME").is_some_and(|home| {
@@ -266,38 +256,10 @@ fn inspect(
     if !resolve::is_worktree(path) {
         return skip("worktree unavailable");
     }
-    let resolved = resolve::Resolved {
-        worktree: path.to_owned(),
-        main_worktree: root.to_owned(),
-        slug: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect(),
-    };
-    let directory = instance::state_dir()?
-        .join(resolved.state_key())
-        .join(&resolved.slug);
-    let lock = match OpenOptions::new()
-        .write(true)
-        .open(directory.join("up.lock"))
-    {
-        Ok(file) => match file.try_lock() {
-            Ok(()) if retain_lock => Some(file),
-            Ok(()) => None,
-            Err(TryLockError::WouldBlock) => return skip("instance lock held"),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
+    let directory = instance_dir(path, root)?;
+    let lock = match up_lock(&directory, retain_lock)? {
+        Ok(lock) => lock,
+        Err(reason) => return skip(reason),
     };
     if last_up::read(&directory).is_some_and(|last| last.running()) {
         return skip("grove up is running");
@@ -346,6 +308,94 @@ fn inspect(
             }
         )),
     }
+}
+
+/// Where `grove up` keeps this worktree's lock and last-run record.
+fn instance_dir(path: &Path, root: &Path) -> Result<PathBuf> {
+    let resolved = resolve::Resolved {
+        worktree: path.to_owned(),
+        main_worktree: root.to_owned(),
+        slug: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    };
+    Ok(instance::state_dir()?
+        .join(resolved.state_key())
+        .join(&resolved.slug))
+}
+
+/// The instance's `up.lock`: `Err(reason)` while another grove holds it, otherwise the
+/// locked file when `retain` asks to keep holding it.
+fn up_lock(
+    directory: &Path,
+    retain: bool,
+) -> Result<std::result::Result<Option<File>, &'static str>> {
+    match OpenOptions::new()
+        .write(true)
+        .open(directory.join("up.lock"))
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) if retain => Ok(Ok(Some(file))),
+            Ok(()) => Ok(Ok(None)),
+            Err(TryLockError::WouldBlock) => Ok(Err("instance lock held")),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Ok(None)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Why a stopped instance is still in use, or None when nothing is: `grove up` holds its
+/// lock or is mid-run, or some process has its working directory or an open file inside.
+/// The checks `clean` makes before removing a worktree, minus the git state, which only
+/// matters when the worktree itself is about to go.
+pub fn instance_busy(
+    path: &Path,
+    root: &Path,
+    processes: &[(u32, PathBuf)],
+) -> Result<Option<String>> {
+    let directory = instance_dir(path, root)?;
+    if let Err(reason) = up_lock(&directory, false)? {
+        return Ok(Some(reason.to_owned()));
+    }
+    if last_up::read(&directory).is_some_and(|last| last.running()) {
+        return Ok(Some("grove up is running".to_owned()));
+    }
+    Ok(crate::free::holder(processes, path).map(|pid| format!("open files (pid {pid})")))
+}
+
+/// Why `git worktree remove` must not run on `path`, or None when it is as safe as
+/// `grove clean --yes` would judge it, with no idle-age guard. With `retain_lock` the
+/// instance's `up.lock` comes back held, so no `grove up` can start until it is dropped.
+pub fn removal_blocker(
+    path: &Path,
+    root: &Path,
+    registry: &Registry,
+    processes: &[(u32, PathBuf)],
+    prs: &std::result::Result<Vec<Pr>, String>,
+    retain_lock: bool,
+) -> Result<(Option<String>, Option<File>)> {
+    inspect(
+        path,
+        root,
+        false,
+        registry,
+        true,
+        processes,
+        prs,
+        ("0", Duration::ZERO),
+    )
+    .map(|(reason, lock)| (reason, lock.filter(|_| retain_lock)))
 }
 
 fn age_guard(path: &Path, min_age: (&str, Duration), now: SystemTime) -> Result<Option<String>> {
@@ -399,21 +449,22 @@ fn age_guard(path: &Path, min_age: (&str, Duration), now: SystemTime) -> Result<
     )
 }
 
-fn worktree_locked(root: &Path, path: &Path) -> Result<bool> {
-    let out = git(root, &["worktree", "list", "--porcelain"])?;
-    if !out.status.success() {
+/// Git marks a locked worktree with a `locked` file in its admin directory; reading it
+/// directly avoids `git worktree list`, which takes seconds once a repo has a thousand
+/// worktrees.
+fn worktree_locked(path: &Path) -> Result<bool> {
+    let admin = git(path, &["rev-parse", "--absolute-git-dir"])?;
+    if !admin.status.success() {
         bail!("cannot check worktree lock");
     }
-    Ok(
-        crate::free::parse_porcelain(&String::from_utf8_lossy(&out.stdout))
-            .iter()
-            .any(|t| t.path == path && t.locked),
-    )
+    Ok(PathBuf::from(String::from_utf8(admin.stdout)?.trim())
+        .join("locked")
+        .exists())
 }
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Pr {
+pub struct Pr {
     number: u64,
     state: String,
     head_ref_name: String,
@@ -442,6 +493,33 @@ fn lookup_prs(root: &Path, lookup: impl FnOnce(&str) -> Result<Vec<Pr>>) -> Resu
     let repo =
         github_repo(&String::from_utf8_lossy(&remote.stdout)).context("origin is not on GitHub")?;
     lookup(&repo)
+}
+
+/// One `gh pr list` per GitHub repository per run, however many worktrees ask.
+#[derive(Default)]
+pub struct PrCache {
+    by_repo: BTreeMap<String, std::result::Result<Vec<Pr>, String>>,
+}
+
+impl PrCache {
+    /// Every PR of the repository `root`'s origin names, or why they are unknown.
+    /// `GROVE_GH_PRS` names a file of `gh pr list --json` output to read instead, for any
+    /// repository — a test seam like `GROVE_PS_FIXTURE`, deliberately undocumented.
+    pub fn for_root(&mut self, root: &Path) -> std::result::Result<Vec<Pr>, String> {
+        if let Some(fixture) = std::env::var_os("GROVE_GH_PRS").filter(|p| !p.is_empty()) {
+            return std::fs::read(&fixture)
+                .map_err(|e| format!("gh unavailable ({e})"))
+                .and_then(|text| serde_json::from_slice(&text).map_err(|e| e.to_string()));
+        }
+        lookup_prs(root, |repo| {
+            self.by_repo
+                .entry(repo.to_owned())
+                .or_insert_with(|| github_prs(repo).map_err(|e| e.to_string()))
+                .clone()
+                .map_err(anyhow::Error::msg)
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 fn github_prs(repo: &str) -> Result<Vec<Pr>> {
@@ -522,7 +600,36 @@ fn pr_eligibility(
     check().map_err(|e| e.to_string())
 }
 
-fn process_paths() -> Result<Vec<(u32, PathBuf)>> {
+/// Positive evidence that the branch checked out at `path` is finished: a merged or
+/// closed PR for it and no open one. Err says why there is none. A detached HEAD has no
+/// branch to match and is never done by this measure.
+pub fn pr_done(
+    path: &Path,
+    prs: &std::result::Result<Vec<Pr>, String>,
+) -> std::result::Result<String, String> {
+    let prs = prs
+        .as_ref()
+        .map_err(|e| format!("pr state unknown ({e})"))?;
+    let branch =
+        git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|e| e.to_string())?;
+    if !branch.status.success() {
+        return Err("detached HEAD".to_owned());
+    }
+    let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
+    let matching: Vec<_> = prs.iter().filter(|pr| pr.head_ref_name == branch).collect();
+    if let Some(pr) = matching.iter().find(|pr| pr.state == "OPEN") {
+        return Err(format!("pr #{} open", pr.number));
+    }
+    matching
+        .iter()
+        .find(|pr| pr.state == "MERGED" || pr.state == "CLOSED")
+        .map(|pr| format!("pr #{} {}", pr.number, pr.state.to_lowercase()))
+        .ok_or_else(|| "no merged/closed PR".to_owned())
+}
+
+/// Every other process's working directory and open files: /proc on Linux, one lsof
+/// working-directory scan elsewhere.
+pub fn process_paths() -> Result<Vec<(u32, PathBuf)>> {
     if !cfg!(target_os = "linux") {
         return crate::free::process_cwds();
     }

@@ -244,6 +244,10 @@ impl Cli {
         // Existing resource fixtures isolate Docker and TCP. Supply their host client
         // at the same external boundary; readiness-specific tests use a real Python script.
         use std::os::unix::fs::PermissionsExt;
+        // No test asks the real t3 or gh: `prune` reads these unless a test points
+        // GROVE_T3_THREADS or GROVE_GH_PRS at fixtures of its own.
+        std::fs::write(state.path().join("no-threads.json"), "[]").expect("threads fixture");
+        std::fs::write(state.path().join("no-prs.json"), "[]").expect("prs fixture");
         let client = state.path().join("mongosh");
         std::fs::write(&client, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -304,6 +308,11 @@ impl Cli {
             .env("GROVE_CACHE_DIR", self.state.path().join("store"))
             .env("PATH", self.client_path())
             .env("GROVE_PORT_RANGE", self.port_range())
+            .env(
+                "GROVE_T3_THREADS",
+                self.state.path().join("no-threads.json"),
+            )
+            .env("GROVE_GH_PRS", self.state.path().join("no-prs.json"))
             .env_remove("GROVE_MACOS_CLONE");
         if let Some(docker) = &self.docker {
             command
@@ -2634,6 +2643,346 @@ fn prune_dry_run_with_selector_lists_only_that_orphan() {
     assert!(!stdout.contains("dry_run_second"), "{stdout}");
     assert!(registry_of(&cli).get(&first).expect("get").is_some());
     assert!(registry_of(&cli).get(&second).expect("get").is_some());
+}
+
+/// A `t3 thread list --json` fixture naming each worktree with its thread's status and
+/// whether it is settled, in the shape t3 will print once the list carries worktree paths.
+fn threads_fixture(cli: &Cli, name: &str, threads: &[(&Path, &str, bool)]) -> String {
+    let items: Vec<serde_json::Value> = threads
+        .iter()
+        .enumerate()
+        .map(|(i, (worktree, status, settled))| {
+            serde_json::json!({
+                "threadId": format!("thread-{i}"),
+                "projectId": "project",
+                "title": "work",
+                "status": status,
+                "settled": settled,
+                "updatedAt": "2026-12-01T00:00:00Z",
+                "worktreePath": worktree,
+            })
+        })
+        .collect();
+    let path = cli.state.path().join(name);
+    std::fs::write(&path, serde_json::to_string(&items).unwrap()).expect("threads fixture");
+    path.to_string_lossy().into_owned()
+}
+
+/// A `gh pr list --json` fixture: one PR per (branch, state).
+fn prs_fixture(cli: &Cli, prs: &[(&str, &str)]) -> String {
+    let items: Vec<serde_json::Value> = prs
+        .iter()
+        .enumerate()
+        .map(|(i, (branch, state))| {
+            serde_json::json!({
+                "number": i + 1,
+                "state": state,
+                "headRefName": branch,
+                "headRefOid": "0000000000000000000000000000000000000000",
+            })
+        })
+        .collect();
+    let path = cli.state.path().join("prs.json");
+    std::fs::write(&path, serde_json::to_string(&items).unwrap()).expect("prs fixture");
+    path.to_string_lossy().into_owned()
+}
+
+fn stopped_instance(cli: &Cli, slug: &str) -> std::path::PathBuf {
+    let wt = cli.worktree(slug);
+    cli.run(&wt, &["up"]).success();
+    cli.run(&wt, &["down"]).success();
+    wt
+}
+
+fn stdout_of(assert: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&assert.get_output().stdout).into_owned()
+}
+
+#[test]
+fn prune_forgets_stopped_instances_whose_work_is_done_and_keeps_their_worktrees() {
+    let cli = Cli::new();
+    let settled = stopped_instance(&cli, "settled_work");
+    let merged = stopped_instance(&cli, "merged_work");
+    let ongoing = stopped_instance(&cli, "ongoing_work");
+    let orphan = stopped_instance(&cli, "deleted_work");
+    std::fs::remove_dir_all(&orphan).expect("delete the worktree");
+    // Uncommitted and unpushed work blocks only removing a worktree, never forgetting it.
+    std::fs::write(settled.join("notes.txt"), "draft\n").expect("dirty file");
+    common::git(&settled, &["commit", "--allow-empty", "-m", "local only"]);
+
+    let threads = threads_fixture(
+        &cli,
+        "threads.json",
+        &[
+            (&settled, "completed", true),
+            (&ongoing, "completed", false),
+            (&merged, "completed", true),
+            (&merged, "completed", false),
+        ],
+    );
+    let prs = prs_fixture(&cli, &[("merged_work", "MERGED"), ("ongoing_work", "OPEN")]);
+    let env = [
+        ("GROVE_T3_THREADS", threads.as_str()),
+        ("GROVE_GH_PRS", prs.as_str()),
+    ];
+
+    let dry = stdout_of(
+        &cli.run_env(&cli.fx.main, &env, &["prune", "--dry-run"])
+            .success(),
+    );
+    let line = |out: &str, slug: &str| {
+        out.lines()
+            .find(|l| l.contains(slug))
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    assert!(
+        line(&dry, "settled_work").contains("would reclaim")
+            && line(&dry, "settled_work").contains("settled t3 thread; worktree kept"),
+        "{dry}"
+    );
+    assert!(
+        line(&dry, "deleted_work").contains("orphaned: worktree no longer exists"),
+        "{dry}"
+    );
+    // One of its two threads is still open, so the merged PR does not count.
+    assert!(!dry.contains("merged_work"), "{dry}");
+    assert!(!dry.contains("ongoing_work"), "{dry}");
+    assert!(dry.contains("1 orphaned, 1 done"), "{dry}");
+    for wt in [&settled, &merged, &ongoing, &orphan] {
+        assert!(registry_of(&cli).get(wt).expect("get").is_some(), "{dry}");
+    }
+
+    // With no thread naming it, the merged PR alone is evidence enough.
+    let threads = threads_fixture(
+        &cli,
+        "threads.json",
+        &[
+            (&settled, "completed", true),
+            (&ongoing, "completed", false),
+        ],
+    );
+    let env = [
+        ("GROVE_T3_THREADS", threads.as_str()),
+        ("GROVE_GH_PRS", prs.as_str()),
+    ];
+    let out = stdout_of(&cli.run_env(&cli.fx.main, &env, &["prune"]).success());
+    assert!(
+        line(&out, "merged_work").contains("pr #1 merged; worktree kept"),
+        "{out}"
+    );
+    assert!(line(&out, "settled_work").contains("reclaimed"), "{out}");
+    assert!(!out.contains("ongoing_work"), "{out}");
+    let registry = registry_of(&cli);
+    assert!(registry.get(&settled).expect("get").is_none());
+    assert!(registry.get(&merged).expect("get").is_none());
+    assert!(registry.get(&orphan).expect("get").is_none());
+    assert!(registry.get(&ongoing).expect("get").is_some());
+    assert!(settled.join("notes.txt").exists() && merged.exists() && ongoing.exists());
+}
+
+#[test]
+fn prune_never_counts_a_missing_thread_or_unreachable_t3_as_done() {
+    let cli = Cli::new();
+    let unknown = stopped_instance(&cli, "nobody_names_it");
+    let orphan = stopped_instance(&cli, "deleted_work");
+    std::fs::remove_dir_all(&orphan).expect("delete the worktree");
+    let missing = cli.state.path().join("no-such-file.json");
+    let missing = missing.to_str().unwrap();
+
+    let pruned = cli
+        .run_env(&cli.fx.main, &[("GROVE_T3_THREADS", missing)], &["prune"])
+        .success();
+    let out = stdout_of(&pruned);
+    let err = String::from_utf8_lossy(&pruned.get_output().stderr).into_owned();
+    assert!(
+        out.contains("deleted_work") && !out.contains("nobody_names_it"),
+        "{out}"
+    );
+    assert!(err.contains("settled t3 threads not checked"), "{err}");
+    assert!(registry_of(&cli).get(&unknown).expect("get").is_some());
+}
+
+#[test]
+fn prune_leaves_running_and_busy_instances_whose_thread_is_settled() {
+    let cli = Cli::new();
+    let running = cli.worktree("running_work");
+    cli.run(&running, &["up"]).success();
+    let busy = stopped_instance(&cli, "busy_work");
+    let threads = threads_fixture(
+        &cli,
+        "threads.json",
+        &[(&running, "completed", true), (&busy, "completed", true)],
+    );
+    let env = [("GROVE_T3_THREADS", threads.as_str())];
+    let mut holder = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir(&busy)
+        .spawn()
+        .expect("spawn holder");
+
+    let out = stdout_of(&cli.run_env(&cli.fx.main, &env, &["prune"]).success());
+    assert!(!out.contains("running_work"), "{out}");
+    assert!(
+        out.contains("skip busy_work") && out.contains(&format!("pid {}", holder.id())),
+        "{out}"
+    );
+    for (slug, wt) in [("running_work", &running), ("busy_work", &busy)] {
+        assert!(registry_of(&cli).get(wt).expect("get").is_some(), "{out}");
+        let rejected = cli.run_env(&cli.fx.main, &env, &["prune", slug]).failure();
+        let err = String::from_utf8_lossy(&rejected.get_output().stderr).into_owned();
+        assert!(err.contains("still has its worktree at"), "{err}");
+        assert!(registry_of(&cli).get(wt).expect("get").is_some(), "{err}");
+    }
+
+    holder.kill().expect("kill holder");
+    holder.wait().expect("reap holder");
+    let out = stdout_of(
+        &cli.run_env(&cli.fx.main, &env, &["prune", "busy_work"])
+            .success(),
+    );
+    assert!(out.contains("reclaimed busy_work"), "{out}");
+    cli.run(&running, &["down"]).success();
+}
+
+#[test]
+fn prune_worktrees_removes_only_safe_done_worktrees() {
+    let cli = Cli::new();
+    let safe = stopped_instance(&cli, "safe_work");
+    let dirty = stopped_instance(&cli, "dirty_work");
+    let unpushed = stopped_instance(&cli, "unpushed_work");
+    let remote = cli.state.path().join("remote.git");
+    common::git(&cli.fx.main, &["init", "--bare", remote.to_str().unwrap()]);
+    common::git(
+        &cli.fx.main,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    for (wt, branch) in [
+        (&safe, "safe_work"),
+        (&dirty, "dirty_work"),
+        (&unpushed, "unpushed_work"),
+    ] {
+        common::git(wt, &["push", "-u", "origin", branch]);
+    }
+    std::fs::write(dirty.join("notes.txt"), "draft\n").expect("dirty file");
+    common::git(&unpushed, &["commit", "--allow-empty", "-m", "local only"]);
+    let threads = threads_fixture(
+        &cli,
+        "threads.json",
+        &[
+            (&safe, "completed", true),
+            (&dirty, "completed", true),
+            (&unpushed, "completed", true),
+        ],
+    );
+    let env = [("GROVE_T3_THREADS", threads.as_str())];
+
+    let dry = stdout_of(
+        &cli.run_env(&cli.fx.main, &env, &["prune", "--worktrees", "--dry-run"])
+            .success(),
+    );
+    assert!(dry.contains("worktree would be removed"), "{dry}");
+    assert!(dry.contains("worktree kept: uncommitted changes"), "{dry}");
+    assert!(dry.contains("worktree kept: unpushed commits"), "{dry}");
+    for wt in [&safe, &dirty, &unpushed] {
+        assert!(wt.exists(), "{dry}");
+        assert!(registry_of(&cli).get(wt).expect("get").is_some(), "{dry}");
+    }
+
+    let out = stdout_of(
+        &cli.run_env(&cli.fx.main, &env, &["prune", "--worktrees"])
+            .success(),
+    );
+    assert!(out.contains("worktree removed"), "{out}");
+    assert!(!safe.exists(), "{out}");
+    assert!(
+        dirty.join("notes.txt").exists() && unpushed.exists(),
+        "{out}"
+    );
+    for wt in [&safe, &dirty, &unpushed] {
+        assert!(registry_of(&cli).get(wt).expect("get").is_none(), "{out}");
+    }
+    let listed = common::git(&cli.fx.main, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("safe_work"), "{listed}");
+}
+
+#[test]
+fn prune_by_name_takes_a_done_instance_and_refuses_one_not_done() {
+    let cli = Cli::new();
+    let done = stopped_instance(&cli, "done_work");
+    let open = stopped_instance(&cli, "open_work");
+    let orphan = stopped_instance(&cli, "deleted_work");
+    std::fs::remove_dir_all(&orphan).expect("delete the worktree");
+    let threads = threads_fixture(
+        &cli,
+        "threads.json",
+        &[(&done, "completed", true), (&open, "completed", false)],
+    );
+    let env = [("GROVE_T3_THREADS", threads.as_str())];
+
+    let rejected = cli
+        .run_env(
+            &cli.fx.main,
+            &env,
+            &["prune", "deleted_work", "done_work", "open_work"],
+        )
+        .failure();
+    let err = String::from_utf8_lossy(&rejected.get_output().stderr).into_owned();
+    assert!(
+        err.contains("`open_work` still has its worktree at") && err.contains("not settled"),
+        "{err}"
+    );
+    for wt in [&done, &open, &orphan] {
+        assert!(registry_of(&cli).get(wt).expect("get").is_some(), "{err}");
+    }
+
+    let out = stdout_of(
+        &cli.run_env(&cli.fx.main, &env, &["prune", "deleted_work", "done_work"])
+            .success(),
+    );
+    assert!(
+        out.contains("deleted_work") && out.contains("done_work"),
+        "{out}"
+    );
+    assert!(out.contains("worktree kept"), "{out}");
+    assert!(registry_of(&cli).get(&done).expect("get").is_none());
+    assert!(registry_of(&cli).get(&orphan).expect("get").is_none());
+    assert!(registry_of(&cli).get(&open).expect("get").is_some());
+    assert!(done.exists());
+}
+
+#[test]
+fn prune_keeps_the_store_entry_of_a_forgotten_instance_whose_worktree_remains() {
+    let cli = Cli::with_config(CACHE_CONFIG);
+    with_lockfile(&cli, "lockfile A\n");
+    let done = cli.worktree("done_work");
+    std::fs::write(done.join("package-lock.json"), "lockfile B\n").expect("edit lockfile");
+    cli.run(&done, &["up"]).success();
+    cli.run(&done, &["down"]).success();
+    let key = registry_of(&cli)
+        .get(&done)
+        .expect("get")
+        .expect("entry")
+        .cache_keys
+        .get("web")
+        .cloned()
+        .expect("key recorded");
+    let threads = threads_fixture(&cli, "threads.json", &[(&done, "completed", true)]);
+
+    let out = stdout_of(
+        &cli.run_env(
+            &cli.fx.main,
+            &[("GROVE_T3_THREADS", threads.as_str())],
+            &["prune"],
+        )
+        .success(),
+    );
+    assert!(out.contains("reclaimed done_work"), "{out}");
+    assert!(registry_of(&cli).get(&done).expect("get").is_none());
+    assert!(
+        cli.state.path().join("store").join(&key).exists(),
+        "a kept worktree still uses its store entry: {out}"
+    );
 }
 
 /// `ls` used to reap, which discarded the pids of a deleted worktree's services without

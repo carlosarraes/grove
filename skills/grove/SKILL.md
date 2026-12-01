@@ -121,6 +121,12 @@ grove prune                      # then forgets the instance and frees its ports
 The database stays until `grove prune --purge`, and `prune` names every one it leaves.
 It also drops store entries no remaining worktree links from.
 
+`grove prune` also forgets a stopped instance whose worktree is still there once its work
+is done: every t3 thread naming the worktree is settled, or its branch has a merged or
+closed PR. The worktree stays (`worktree kept` on its line); `grove prune --worktrees`
+also removes it when it is clean and pushed or merged, and says why it kept any other.
+Run `--dry-run` first either way.
+
 When several have already piled up, stop the ones nobody is working in:
 
 ```

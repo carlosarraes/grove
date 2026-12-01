@@ -346,7 +346,7 @@ fn listener(port: u16) -> Option<Listener> {
 }
 
 /// What frees descriptors on a shared mongod, in the order to try them.
-const FD_CURE: &str = "`grove prune --purge` (`--dry-run` first) drops the databases of orphaned instances (worktree gone); plain `grove prune` keeps them; `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs, which makes their instances orphans for the next `grove prune --purge`; `grove release --stopped` only frees ports and keeps the data, so it frees no descriptors";
+const FD_CURE: &str = "`grove prune --purge` (`--dry-run` first) drops the databases of orphaned instances (worktree gone) and of stopped ones whose t3 thread is settled or PR merged/closed; plain `grove prune` keeps them; `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs, which makes their instances orphans for the next `grove prune --purge`; `grove release --stopped` only frees ports and keeps the data, so it frees no descriptors";
 
 /// The shared mongod keeps a few files open per collection and index of every database
 /// it holds, and WiredTiger panics, taking the container down, on the first open past

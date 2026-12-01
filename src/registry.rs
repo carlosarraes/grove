@@ -419,6 +419,25 @@ impl Registry {
         })
     }
 
+    /// Drop one stopped instance whose worktree is still there, for `prune` once it has
+    /// shown the work is done. Rechecked under the lock: an instance a concurrent `up`
+    /// started is kept and None comes back. Leftover handles are stopped before the entry
+    /// goes, since the pids leave with it.
+    pub fn forget_if_stopped(&self, worktree: &Path) -> Result<Option<Entry>> {
+        self.with_lock(|state| {
+            let key = key(worktree);
+            match state.instances.get(&key) {
+                Some(entry) if !entry.is_running() => {
+                    for handle in entry.services.values() {
+                        crate::supervise::stop(handle)?;
+                    }
+                    Ok(state.instances.remove(&key))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
     /// Read-modify-write under an exclusive lock on a sidecar file. The lock is a
     /// separate file because the registry itself is replaced by rename, which would
     /// otherwise hand the next writer a lock on an unlinked inode.

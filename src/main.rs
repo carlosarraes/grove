@@ -114,7 +114,9 @@ impl Machine {
     about,
     disable_help_subcommand = true,
     after_help = "Worktree commands act on the worktree you run them in. `ls`, `top`, `health`, `prune`, \
-                  `release` and `clean` are machine-wide. `ls`, `status`, `doctor`, `down`, `gate`, `prune`, \
+                  `release` and `clean` are machine-wide. `prune` forgets orphaned instances and \
+                  stopped ones whose t3 thread is settled or whose PR is merged or closed, keeping \
+                  their worktrees unless `--worktrees` and `clean` would remove them. `ls`, `status`, `doctor`, `down`, `gate`, `prune`, \
                   `release` and `clean` accept instance names as `grove ls` shows them, or worktree paths: \
                   `grove status feature_branch`. `release` frees stopped instances' port blocks \
                   (`grove release --stopped`, then `--yes`); a full range makes `up` take the block \
@@ -257,7 +259,7 @@ enum Command {
         #[arg(value_name = "SERVICE")]
         services: Vec<String>,
     },
-    /// Remove idle worktrees with pushed commits or merged/closed PRs (dry-run by default); prune forgets orphaned instances
+    /// Remove idle worktrees with pushed commits or merged/closed PRs (dry-run by default); prune forgets orphaned and done instances
     Clean {
         /// Instance names as `grove ls` shows them, or recorded worktree paths
         #[arg(value_name = "NAME")]
@@ -287,7 +289,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Stop and forget all orphaned instances, or only the selected orphans
+    /// Stop and forget orphaned instances and stopped ones whose t3 thread is settled or PR merged/closed (worktree kept), or only the selected ones
     Prune {
         /// Instance names as `grove ls` shows them, or recorded worktree paths
         #[arg(value_name = "NAME")]
@@ -301,6 +303,10 @@ enum Command {
         /// Name what would be reclaimed, and reclaim nothing
         #[arg(long)]
         dry_run: bool,
+        /// Also remove the worktrees of done instances when `grove clean` would: clean,
+        /// pushed or merged/closed, unlocked, unused, not the main checkout
+        #[arg(long = "worktrees")]
+        remove_worktrees: bool,
     },
     /// Free the port blocks of stopped instances, keeping worktree, env files, database and containers (dry-run by default)
     Release {
@@ -928,173 +934,10 @@ fn main() -> Result<()> {
             worktrees,
             purge,
             dry_run,
+            remove_worktrees,
         }) => {
-            let registry = grove::instance::registry()?;
             let selectors: Vec<String> = names.into_iter().chain(worktrees).collect();
-            let selected = !selectors.is_empty();
-
-            // A dry run must not reap: `reap` removes the entries as it returns them, so
-            // rehearsing with it would be the destructive act it exists to avoid.
-            let orphans: Vec<Entry> = if selected {
-                let chosen = select_entries(&registry.list()?, &selectors, &cwd)?;
-                for (selector, entry) in selectors.iter().zip(&chosen) {
-                    if !entry.is_orphaned() {
-                        bail!(
-                            "`{selector}` still has its worktree at {}; `grove down` stops it",
-                            entry.worktree.display()
-                        );
-                    }
-                }
-                dedup_by_worktree(chosen)
-            } else if dry_run {
-                registry
-                    .list()?
-                    .into_iter()
-                    .filter(|e| e.is_orphaned())
-                    .collect()
-            } else {
-                // Stop the services before dropping the entry: once it is gone the pids go
-                // with it, and nothing can reach those processes again.
-                registry.reap()?
-            };
-
-            // After the reap, so a reaped orphan's key no longer counts. Referenced means a
-            // worktree that still exists recorded it: an entry only a deleted worktree
-            // knew about would never be linked from again.
-            let referenced: std::collections::HashSet<String> = registry
-                .list()?
-                .iter()
-                .filter(|e| !e.is_orphaned())
-                .flat_map(|e| e.cache_keys.values().cloned())
-                .collect();
-            let store = grove::store::dir()?;
-            let planned_swept = if selected {
-                Vec::new()
-            } else {
-                grove::store::unreferenced(&store, &referenced)?
-            };
-            let stale_temp_count = planned_swept
-                .iter()
-                .filter(|name| name.rsplit_once(".tmp-").is_some())
-                .count();
-            let stale_temp_bytes = grove::store::stale_temp_bytes(&store, &planned_swept)?;
-            let swept = if selected {
-                Vec::new()
-            } else if dry_run {
-                planned_swept.clone()
-            } else {
-                grove::store::gc(&store, &referenced)?
-            };
-
-            if orphans.is_empty() && swept.is_empty() {
-                println!("nothing to reclaim");
-                return Ok(());
-            }
-
-            let mut left = 0;
-            for orphan in &orphans {
-                if !dry_run {
-                    for handle in orphan.services.values() {
-                        grove::supervise::stop(handle)?;
-                    }
-                    if selected {
-                        registry.release(&orphan.worktree)?;
-                    }
-                }
-                let ports: Vec<String> = orphan
-                    .ports
-                    .iter()
-                    .map(|(n, p)| format!("{n}={p}"))
-                    .collect();
-                let verb = if dry_run {
-                    "would reclaim"
-                } else {
-                    "reclaimed"
-                };
-                // The database rides on the row, whatever happens to it. It outlives the
-                // worktree either way, and the count printed at the end is not an audit:
-                // a number nobody named is a number nobody audits.
-                let database = orphan
-                    .db_name
-                    .as_deref()
-                    .map(|db| format!("  database {db}"))
-                    .unwrap_or_default();
-                println!("{verb} {:<28} {}{database}", orphan.slug, ports.join(" "));
-
-                let Some(database) = &orphan.db_name else {
-                    continue;
-                };
-                match (&orphan.db_resource, purge, dry_run) {
-                    (_, false, _) => left += 1,
-                    (Some(_), true, true) => println!("  database {database} would be dropped"),
-                    (Some(at), true, false) => {
-                        match grove::resource::drop_database_at(&at.name, at.port, database) {
-                            Ok(()) => println!("  database {database} dropped"),
-                            Err(e) => println!("  database {database} left in place: {e:#}"),
-                        }
-                    }
-                    // Written before grove recorded where the datastore was, and the
-                    // worktree that could have said is already gone. Hand over the command
-                    // rather than imply this was handled.
-                    (None, true, _) => {
-                        println!(
-                            "  database {database} left in place — this instance predates \
-                             grove recording its datastore, so grove cannot reach it"
-                        );
-                        println!(
-                            "    {}",
-                            grove::resource::drop_database_hint(27017, database)
-                        );
-                    }
-                }
-            }
-            if selected {
-                println!("store sweep skipped; store entries are shared");
-            }
-            // Once, not once per orphan: eighteen "left in place" lines said eighteen
-            // times what one line with the number in it says better.
-            if left > 0 || dry_run {
-                println!();
-            }
-            match left {
-                0 => {}
-                1 => println!("1 database left in place (--purge drops it)"),
-                n => println!("{n} databases left in place (--purge drops them)"),
-            }
-            for name in swept
-                .iter()
-                .filter(|name| name.rsplit_once(".tmp-").is_some())
-            {
-                println!(
-                    "{} {name}",
-                    if dry_run { "would remove" } else { "removed" }
-                );
-            }
-            let store_entries = swept.len().saturating_sub(stale_temp_count);
-            match store_entries {
-                0 => {}
-                n => println!(
-                    "{} {n} store {} no worktree references",
-                    if dry_run { "would remove" } else { "removed" },
-                    if n == 1 { "entry" } else { "entries" }
-                ),
-            }
-            if stale_temp_count > 0 {
-                println!(
-                    "{} {stale_temp_count} stale store temp {} ({})",
-                    if dry_run { "would remove" } else { "removed" },
-                    if stale_temp_count == 1 {
-                        "path"
-                    } else {
-                        "paths"
-                    },
-                    human_size(stale_temp_bytes)
-                );
-            }
-            if dry_run {
-                println!("{} orphaned. Nothing reclaimed (--dry-run).", orphans.len());
-            }
-            Ok(())
+            prune(&cwd, &selectors, purge, dry_run, remove_worktrees)
         }
         Some(Command::Release {
             names,
@@ -1543,6 +1386,399 @@ fn dedup_by_worktree(entries: Vec<Entry>) -> Vec<Entry> {
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_values()
         .collect()
+}
+
+/// A stopped instance whose worktree is still on disk but whose work is done: `prune`
+/// forgets it like an orphan, and keeps the worktree unless asked and it is safe.
+struct Finished {
+    entry: Entry,
+    /// The main checkout of its repository.
+    root: PathBuf,
+    /// The evidence, as printed: "settled t3 thread", "pr #12 merged".
+    why: String,
+}
+
+/// What `prune` concluded about a stopped instance that still has its worktree.
+enum Verdict {
+    Done(Finished),
+    /// Done, but something is still using it.
+    Busy(Finished, String),
+    NotDone(String),
+}
+
+/// Whether each stopped, non-orphaned instance's work is done. The process scan runs at
+/// most once, and only when some instance is done, since it is the slow part on macOS.
+fn judge(
+    entries: &[&Entry],
+    all: &[Entry],
+    evidence: &mut grove::done::Evidence,
+) -> Result<Vec<Verdict>> {
+    let mut verdicts: Vec<Verdict> = entries
+        .iter()
+        .map(|entry| {
+            let root = match grove::resolve::resolve(&entry.worktree) {
+                Ok(resolved) if resolved.is_main() => {
+                    return Verdict::NotDone("main checkout".to_owned());
+                }
+                Ok(resolved) => resolved.main_worktree,
+                Err(_) => return Verdict::NotDone("not resolvable as a git worktree".to_owned()),
+            };
+            match evidence.done(&entry.worktree, &root) {
+                Ok(why) => Verdict::Done(Finished {
+                    entry: (*entry).clone(),
+                    root,
+                    why,
+                }),
+                Err(why) => Verdict::NotDone(why),
+            }
+        })
+        .collect();
+    if !verdicts.iter().any(|v| matches!(v, Verdict::Done(_))) {
+        return Ok(verdicts);
+    }
+    let processes = grove::clean::process_paths()?;
+    let activity = grove::top::Activity::sample(all);
+    for verdict in &mut verdicts {
+        let Verdict::Done(finished) = verdict else {
+            continue;
+        };
+        let worktree = &finished.entry.worktree;
+        let busy = if activity.is_busy(worktree) {
+            Some("agent or tests running in it".to_owned())
+        } else {
+            grove::clean::instance_busy(worktree, &finished.root, &processes)?
+        };
+        if let Some(busy) = busy {
+            let Verdict::Done(finished) =
+                std::mem::replace(verdict, Verdict::NotDone(String::new()))
+            else {
+                unreachable!()
+            };
+            *verdict = Verdict::Busy(finished, busy);
+        }
+    }
+    Ok(verdicts)
+}
+
+/// `grove prune`: forget orphaned instances, and stopped instances whose work is done
+/// even though their worktree remains. Worktrees go only with `--worktrees`, and only
+/// when `grove clean` would remove them.
+fn prune(
+    cwd: &Path,
+    selectors: &[String],
+    purge: bool,
+    dry_run: bool,
+    remove_worktrees: bool,
+) -> Result<()> {
+    let registry = grove::instance::registry()?;
+    let selected = !selectors.is_empty();
+    let entries = registry.list()?;
+    let mut evidence = grove::done::Evidence::default();
+
+    // Every selector is judged before anything is reclaimed, so one bad name leaves the
+    // rest untouched.
+    let (planned_orphans, finished) = if selected {
+        let chosen = select_entries(&entries, selectors, cwd)?;
+        let mut orphans = Vec::new();
+        let mut finished = Vec::new();
+        for (selector, entry) in selectors.iter().zip(chosen) {
+            if entry.is_orphaned() {
+                orphans.push(entry);
+                continue;
+            }
+            if entry.is_running() {
+                bail!(
+                    "`{selector}` still has its worktree at {} and is running; `grove down` stops it",
+                    entry.worktree.display()
+                );
+            }
+            let verdict = judge(&[&entry], &entries, &mut evidence)?
+                .pop()
+                .context("no verdict")?;
+            match verdict {
+                Verdict::Done(done) => finished.push(done),
+                Verdict::Busy(_, busy) => bail!(
+                    "`{selector}` still has its worktree at {} and is in use ({busy}); `grove down` stops it",
+                    entry.worktree.display()
+                ),
+                Verdict::NotDone(why) => bail!(
+                    "`{selector}` still has its worktree at {} and its work is not known to be done ({why}); \
+                     prune forgets a stopped instance once its t3 thread is settled or its PR merged or closed; \
+                     `grove down` stops it",
+                    entry.worktree.display()
+                ),
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        finished.retain(|f: &Finished| seen.insert(f.entry.worktree.clone()));
+        (dedup_by_worktree(orphans), finished)
+    } else {
+        let orphans: Vec<Entry> = entries
+            .iter()
+            .filter(|e| e.is_orphaned())
+            .cloned()
+            .collect();
+        let stopped: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| !e.is_orphaned() && !e.is_running())
+            .collect();
+        let mut finished = Vec::new();
+        for verdict in judge(&stopped, &entries, &mut evidence)? {
+            match verdict {
+                Verdict::Done(done) => finished.push(done),
+                Verdict::Busy(done, busy) => println!(
+                    "skip {:<28} {}, but in use ({busy})",
+                    done.entry.slug, done.why
+                ),
+                Verdict::NotDone(_) => {}
+            }
+        }
+        (orphans, finished)
+    };
+    for warning in evidence.warnings() {
+        eprintln!("grove: {warning}");
+    }
+
+    // A dry run must not reap: `reap` removes the entries as it returns them, so
+    // rehearsing with it would be the destructive act it exists to avoid.
+    let orphans = if selected || dry_run {
+        planned_orphans
+    } else {
+        // Stop the services before dropping the entry: once it is gone the pids go
+        // with it, and nothing can reach those processes again.
+        registry.reap()?
+    };
+    if !dry_run && selected {
+        for orphan in &orphans {
+            for handle in orphan.services.values() {
+                grove::supervise::stop(handle)?;
+            }
+            registry.release(&orphan.worktree)?;
+        }
+    }
+
+    // Each finished instance with what happens to its worktree: None keeps it silently
+    // (no --worktrees), Some(Ok) removes it, Some(Err) keeps it and says why.
+    let processes = if remove_worktrees && !finished.is_empty() {
+        grove::clean::process_paths()?
+    } else {
+        Vec::new()
+    };
+    let mut reclaimed: Vec<(Finished, Option<std::result::Result<(), String>>)> = Vec::new();
+    let mut pruned_repos = std::collections::BTreeSet::new();
+    for done in finished {
+        let path = done.entry.worktree.clone();
+        let (blocker, lock) = if remove_worktrees {
+            let prs = evidence.prs(&done.root).clone();
+            let (reason, lock) = grove::clean::removal_blocker(
+                &path, &done.root, &registry, &processes, &prs, !dry_run,
+            )?;
+            (Some(reason), lock)
+        } else {
+            (None, None)
+        };
+        if dry_run {
+            reclaimed.push((done, blocker.map(|b| b.map_or(Ok(()), Err))));
+            continue;
+        }
+        let Some(entry) = registry.forget_if_stopped(&path)? else {
+            println!("skip {:<28} started since prune looked", done.entry.slug);
+            continue;
+        };
+        let worktree = match blocker {
+            None => None,
+            Some(Some(reason)) => Some(Err(reason)),
+            Some(None) => {
+                let output = std::process::Command::new("git")
+                    .current_dir(&done.root)
+                    .args(["worktree", "remove"])
+                    .arg(&path)
+                    .output()
+                    .with_context(|| format!("remove {}", path.display()))?;
+                if output.status.success() {
+                    pruned_repos.insert(done.root.clone());
+                    Some(Ok(()))
+                } else {
+                    Some(Err(format!(
+                        "git worktree remove failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )))
+                }
+            }
+        };
+        drop(lock);
+        reclaimed.push((Finished { entry, ..done }, worktree));
+    }
+    for repo in &pruned_repos {
+        let result = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["worktree", "prune"])
+            .output()?;
+        if !result.status.success() {
+            bail!("git worktree prune failed in {}", repo.display());
+        }
+    }
+
+    // A store entry stays referenced while any worktree that recorded it remains: a live
+    // instance's, or one prune forgot but left on disk, whose tree still came from it.
+    let gone: std::collections::HashSet<&Path> = reclaimed
+        .iter()
+        .filter(|(_, worktree)| matches!(worktree, Some(Ok(()))))
+        .map(|(done, _)| done.entry.worktree.as_path())
+        .collect();
+    let referenced: std::collections::HashSet<String> = registry
+        .list()?
+        .iter()
+        .chain(reclaimed.iter().map(|(done, _)| &done.entry))
+        .filter(|e| !e.is_orphaned() && !gone.contains(e.worktree.as_path()))
+        .flat_map(|e| e.cache_keys.values().cloned())
+        .collect();
+    let store = grove::store::dir()?;
+    let planned_swept = if selected {
+        Vec::new()
+    } else {
+        grove::store::unreferenced(&store, &referenced)?
+    };
+    let stale_temp_count = planned_swept
+        .iter()
+        .filter(|name| name.rsplit_once(".tmp-").is_some())
+        .count();
+    let stale_temp_bytes = grove::store::stale_temp_bytes(&store, &planned_swept)?;
+    let swept = if selected {
+        Vec::new()
+    } else if dry_run {
+        planned_swept.clone()
+    } else {
+        grove::store::gc(&store, &referenced)?
+    };
+
+    if orphans.is_empty() && reclaimed.is_empty() && swept.is_empty() {
+        println!("nothing to reclaim");
+        return Ok(());
+    }
+
+    let verb = if dry_run {
+        "would reclaim"
+    } else {
+        "reclaimed"
+    };
+    let mut left = 0;
+    let rows = orphans
+        .iter()
+        .map(|orphan| {
+            let why = orphan.orphaned().map_or_else(
+                || "orphaned".to_owned(),
+                |o| format!("orphaned: worktree {o}"),
+            );
+            (orphan, why)
+        })
+        .chain(reclaimed.iter().map(|(done, worktree)| {
+            let fate = match (worktree, dry_run) {
+                (None, _) => "worktree kept".to_owned(),
+                (Some(Ok(())), true) => "worktree would be removed".to_owned(),
+                (Some(Ok(())), false) => "worktree removed".to_owned(),
+                (Some(Err(reason)), _) => format!("worktree kept: {reason}"),
+            };
+            (&done.entry, format!("{}; {fate}", done.why))
+        }));
+    for (entry, why) in rows {
+        let ports: Vec<String> = entry
+            .ports
+            .iter()
+            .map(|(n, p)| format!("{n}={p}"))
+            .collect();
+        // The database rides on the row, whatever happens to it. It outlives the
+        // worktree either way, and the count printed at the end is not an audit:
+        // a number nobody named is a number nobody audits.
+        let database = entry
+            .db_name
+            .as_deref()
+            .map(|db| format!("  database {db}"))
+            .unwrap_or_default();
+        println!(
+            "{verb} {:<28} {}{database}  ({why})",
+            entry.slug,
+            ports.join(" ")
+        );
+
+        let Some(database) = &entry.db_name else {
+            continue;
+        };
+        match (&entry.db_resource, purge, dry_run) {
+            (_, false, _) => left += 1,
+            (Some(_), true, true) => println!("  database {database} would be dropped"),
+            (Some(at), true, false) => {
+                match grove::resource::drop_database_at(&at.name, at.port, database) {
+                    Ok(()) => println!("  database {database} dropped"),
+                    Err(e) => println!("  database {database} left in place: {e:#}"),
+                }
+            }
+            // Written before grove recorded where the datastore was, and the
+            // worktree that could have said is already gone. Hand over the command
+            // rather than imply this was handled.
+            (None, true, _) => {
+                println!(
+                    "  database {database} left in place — this instance predates \
+                     grove recording its datastore, so grove cannot reach it"
+                );
+                println!(
+                    "    {}",
+                    grove::resource::drop_database_hint(27017, database)
+                );
+            }
+        }
+    }
+    if selected {
+        println!("store sweep skipped; store entries are shared");
+    }
+    // Once, not once per instance: eighteen "left in place" lines said eighteen
+    // times what one line with the number in it says better.
+    if left > 0 || dry_run {
+        println!();
+    }
+    match left {
+        0 => {}
+        1 => println!("1 database left in place (--purge drops it)"),
+        n => println!("{n} databases left in place (--purge drops them)"),
+    }
+    for name in swept
+        .iter()
+        .filter(|name| name.rsplit_once(".tmp-").is_some())
+    {
+        println!(
+            "{} {name}",
+            if dry_run { "would remove" } else { "removed" }
+        );
+    }
+    let store_entries = swept.len().saturating_sub(stale_temp_count);
+    match store_entries {
+        0 => {}
+        n => println!(
+            "{} {n} store {} no worktree references",
+            if dry_run { "would remove" } else { "removed" },
+            if n == 1 { "entry" } else { "entries" }
+        ),
+    }
+    if stale_temp_count > 0 {
+        println!(
+            "{} {stale_temp_count} stale store temp {} ({})",
+            if dry_run { "would remove" } else { "removed" },
+            if stale_temp_count == 1 {
+                "path"
+            } else {
+                "paths"
+            },
+            human_size(stale_temp_bytes)
+        );
+    }
+    if dry_run {
+        println!(
+            "{} orphaned, {} done with worktree present. Nothing reclaimed (--dry-run).",
+            orphans.len(),
+            reclaimed.len()
+        );
+    }
+    Ok(())
 }
 
 /// `grove release`: hand stopped instances' port blocks back to the range. Only the

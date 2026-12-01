@@ -1,6 +1,7 @@
 pub mod clean;
 pub mod config;
 pub mod doctor;
+pub mod done;
 pub mod exposure;
 pub mod footprint;
 pub mod free;

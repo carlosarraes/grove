@@ -139,7 +139,7 @@ impl std::error::Error for Exhausted {}
 
 /// What releases a block. Stopping an instance does not: its block stays reserved so it
 /// comes back on the same ports, until `grove release` or an exhausted `up` takes it.
-pub const CURE: &str = "`grove release --stopped` (dry run, then `--yes`) frees blocks of stopped instances, keeping their worktrees and data; `grove prune` frees blocks of orphaned instances (worktree gone); `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs and releases theirs; GROVE_PORT_RANGE=low-high widens the range";
+pub const CURE: &str = "`grove release --stopped` (dry run, then `--yes`) frees blocks of stopped instances, keeping their worktrees and data; `grove prune` frees blocks of orphaned instances (worktree gone) and of stopped ones whose t3 thread is settled or PR merged/closed, keeping their worktrees; `grove clean` (dry run, then `--yes`) removes idle worktrees with pushed commits or merged/closed PRs and releases theirs; GROVE_PORT_RANGE=low-high widens the range";
 
 /// Blocks in a range the registry has promised away, by the state of their holder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

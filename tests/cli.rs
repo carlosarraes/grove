@@ -2668,17 +2668,19 @@ fn threads_fixture(cli: &Cli, name: &str, threads: &[(&Path, &str, bool)]) -> St
     path.to_string_lossy().into_owned()
 }
 
-/// A `gh pr list --json` fixture: one PR per (branch, state).
-fn prs_fixture(cli: &Cli, prs: &[(&str, &str)]) -> String {
+/// A `gh pr list --json` fixture: one PR per (worktree, state), headed at the
+/// worktree's current commit on the branch named after it.
+fn prs_fixture(cli: &Cli, prs: &[(&Path, &str)]) -> String {
     let items: Vec<serde_json::Value> = prs
         .iter()
         .enumerate()
-        .map(|(i, (branch, state))| {
+        .map(|(i, (worktree, state))| {
             serde_json::json!({
                 "number": i + 1,
                 "state": state,
-                "headRefName": branch,
-                "headRefOid": "0000000000000000000000000000000000000000",
+                "headRefName": worktree.file_name().unwrap().to_str().unwrap(),
+                "headRefOid": common::git(worktree, &["rev-parse", "HEAD"]).trim(),
+                "isCrossRepository": false,
             })
         })
         .collect();
@@ -2720,7 +2722,7 @@ fn prune_forgets_stopped_instances_whose_work_is_done_and_keeps_their_worktrees(
             (&merged, "completed", false),
         ],
     );
-    let prs = prs_fixture(&cli, &[("merged_work", "MERGED"), ("ongoing_work", "OPEN")]);
+    let prs = prs_fixture(&cli, &[(&merged, "MERGED"), (&ongoing, "OPEN")]);
     let env = [
         ("GROVE_T3_THREADS", threads.as_str()),
         ("GROVE_GH_PRS", prs.as_str()),

@@ -469,6 +469,9 @@ pub struct Pr {
     state: String,
     head_ref_name: String,
     head_ref_oid: String,
+    /// A PR from a fork can share a branch name with unrelated local work.
+    #[serde(default)]
+    is_cross_repository: bool,
 }
 
 fn github_repo(url: &str) -> Option<String> {
@@ -534,7 +537,7 @@ fn github_prs(repo: &str) -> Result<Vec<Pr>> {
             "--limit",
             "4000",
             "--json",
-            "number,state,headRefName,headRefOid",
+            "number,state,headRefName,headRefOid,isCrossRepository",
         ])
         .output()
         .context("gh unavailable")?;
@@ -601,8 +604,10 @@ fn pr_eligibility(
 }
 
 /// Positive evidence that the branch checked out at `path` is finished: a merged or
-/// closed PR for it and no open one. Err says why there is none. A detached HEAD has no
-/// branch to match and is never done by this measure.
+/// closed same-repository PR for it whose head contains the local HEAD, and no open one.
+/// A branch name alone is not enough: it may be reused for new work after an old PR
+/// closed. Err says why there is none. A detached HEAD has no branch to match and is
+/// never done by this measure.
 pub fn pr_done(
     path: &Path,
     prs: &std::result::Result<Vec<Pr>, String>,
@@ -616,15 +621,35 @@ pub fn pr_done(
         return Err("detached HEAD".to_owned());
     }
     let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
-    let matching: Vec<_> = prs.iter().filter(|pr| pr.head_ref_name == branch).collect();
+    let matching: Vec<_> = prs
+        .iter()
+        .filter(|pr| pr.head_ref_name == branch && !pr.is_cross_repository)
+        .collect();
     if let Some(pr) = matching.iter().find(|pr| pr.state == "OPEN") {
         return Err(format!("pr #{} open", pr.number));
     }
-    matching
+    let finished: Vec<_> = matching
         .iter()
-        .find(|pr| pr.state == "MERGED" || pr.state == "CLOSED")
-        .map(|pr| format!("pr #{} {}", pr.number, pr.state.to_lowercase()))
-        .ok_or_else(|| "no merged/closed PR".to_owned())
+        .filter(|pr| pr.state == "MERGED" || pr.state == "CLOSED")
+        .collect();
+    if finished.is_empty() {
+        return Err("no merged/closed PR".to_owned());
+    }
+    for pr in &finished {
+        let covered = git(
+            path,
+            &["merge-base", "--is-ancestor", "HEAD", &pr.head_ref_oid],
+        )
+        .map_err(|e| e.to_string())?;
+        if covered.status.success() {
+            return Ok(format!("pr #{} {}", pr.number, pr.state.to_lowercase()));
+        }
+    }
+    Err(format!(
+        "commits since pr #{} {}",
+        finished[0].number,
+        finished[0].state.to_lowercase()
+    ))
 }
 
 /// Every other process's working directory and open files: /proc on Linux, one lsof
@@ -737,6 +762,7 @@ mod pr_tests {
             state: "OPEN".into(),
             head_ref_name: "second".into(),
             head_ref_oid: local.clone(),
+            is_cross_repository: false,
         });
         assert!(
             pr_eligibility(repo, &Ok(mixed))
@@ -762,6 +788,39 @@ mod pr_tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn pr_done_needs_a_same_repo_pr_containing_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        command(repo, &["init", "-b", "topic"]);
+        command(repo, &["config", "user.email", "test@example.com"]);
+        command(repo, &["config", "user.name", "Test"]);
+        command(repo, &["commit", "--allow-empty", "-m", "base"]);
+        let head = command(repo, &["rev-parse", "HEAD"]);
+        let prs = |state: &str, oid: &str, fork: bool| -> std::result::Result<Vec<Pr>, String> {
+            Ok(serde_json::from_value(serde_json::json!([{"number":7,"state":state,"headRefName":"topic","headRefOid":oid,"isCrossRepository":fork}])).unwrap())
+        };
+        assert_eq!(
+            pr_done(repo, &prs("MERGED", &head, false)).as_deref(),
+            Ok("pr #7 merged")
+        );
+        assert!(pr_done(repo, &prs("CLOSED", &head, true)).is_err());
+        assert!(pr_done(repo, &prs("OPEN", &head, false)).is_err());
+        command(
+            repo,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "new work on a reused branch",
+            ],
+        );
+        assert_eq!(
+            pr_done(repo, &prs("MERGED", &head, false)).unwrap_err(),
+            "commits since pr #7 merged"
         );
     }
 

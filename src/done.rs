@@ -187,19 +187,43 @@ fn list_threads(root: &Path) -> Result<Vec<Thread>, String> {
     parse(&stdout)
 }
 
-/// The JSON array, after any log records t3 printed ahead of it.
+/// The JSON array (or `{ "threads": [...] }`), after any log records t3 printed ahead
+/// of it. Log lines like `[warn]` or `[10:32:55]` also start with `[` and are not JSON.
 fn parse(text: &str) -> Result<Vec<Thread>, String> {
-    let start = text
-        .lines()
-        .scan(0, |offset, line| {
-            let at = *offset;
-            *offset += line.len() + 1;
-            Some((at, line))
-        })
-        .find(|(_, line)| line.trim_start().starts_with('['))
-        .map(|(at, _)| at)
-        .ok_or("t3 thread list printed no JSON array")?;
-    serde_json::from_str(&text[start..]).map_err(|e| format!("t3 thread list: {e}"))
+    let start = json_payload_start(text).ok_or("t3 thread list printed no JSON")?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text[start..]).map_err(|e| format!("t3 thread list: {e}"))?;
+    let items = match &value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(o) => o
+            .get("threads")
+            .and_then(|t| t.as_array())
+            .ok_or("t3 thread list JSON object has no \"threads\" array")?,
+        _ => return Err("t3 thread list JSON is not an array or object".to_owned()),
+    };
+    serde_json::from_value(serde_json::Value::Array(items.clone()))
+        .map_err(|e| format!("t3 thread list: {e}"))
+}
+
+/// Index of the first JSON value: an array of objects, an empty array, or an object.
+/// Skips log lines that happen to begin with `[`.
+fn json_payload_start(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let at = offset + (line.len() - trimmed.len());
+        if trimmed.starts_with('{') {
+            return Some(at);
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let rest = rest.trim_start();
+            if rest.is_empty() || rest.starts_with('{') || rest.starts_with(']') {
+                return Some(at);
+            }
+        }
+        offset += line.len() + 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -215,6 +239,15 @@ mod tests {
         assert_eq!(threads.len(), 1);
         assert!(threads[0].settled && threads[0].worktree_path.is_none());
         assert!(parse("no json here").is_err());
+        // t3 on a loaded host prints `[10:32:55] ...` ahead of the array; that is not JSON.
+        let threads = parse(
+            "[10:32:55] fetching\n[warn] migration\n[{\"threadId\":\"a\",\"settled\":true}]\n",
+        )
+        .unwrap();
+        assert_eq!(threads[0].thread_id, "a");
+        let wrapped = parse("{\"threads\":[{\"threadId\":\"b\",\"settled\":true}]}").unwrap();
+        assert_eq!(wrapped[0].thread_id, "b");
+        assert!(parse("[10:32:55] only a log line").is_err());
     }
 
     #[test]

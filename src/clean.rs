@@ -209,6 +209,9 @@ pub fn run(
         }
     }
     footer(removable, skipped, removed, total, yes);
+    if let Some(summary) = pr_cache.summary() {
+        println!("{summary}");
+    }
     Ok(())
 }
 
@@ -238,7 +241,7 @@ fn inspect(
     registry: &Registry,
     retain_lock: bool,
     processes: &[(u32, PathBuf)],
-    prs: &std::result::Result<Vec<Pr>, String>,
+    prs: &PrState,
     min_age: (&str, Duration),
 ) -> Result<(Option<String>, Option<File>)> {
     let skip = |reason: &str| Ok((Some(reason.to_owned()), None));
@@ -382,7 +385,7 @@ pub fn removal_blocker(
     root: &Path,
     registry: &Registry,
     processes: &[(u32, PathBuf)],
-    prs: &std::result::Result<Vec<Pr>, String>,
+    prs: &PrState,
     retain_lock: bool,
 ) -> Result<(Option<String>, Option<File>)> {
     inspect(
@@ -462,17 +465,43 @@ fn worktree_locked(path: &Path) -> Result<bool> {
         .exists())
 }
 
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pr {
-    number: u64,
-    state: String,
-    head_ref_name: String,
-    head_ref_oid: String,
+    pub(crate) number: u64,
+    pub(crate) state: String,
+    pub(crate) head_ref_name: String,
+    pub(crate) head_ref_oid: String,
     /// A PR from a fork can share a branch name with unrelated local work.
     #[serde(default)]
-    is_cross_repository: bool,
+    pub(crate) is_cross_repository: bool,
 }
+
+/// A repository's PRs and where they came from.
+#[derive(Clone)]
+pub struct Prs {
+    pub list: Vec<Pr>,
+    /// Read from the on-disk copy because GitHub stayed unavailable. Only its merged and
+    /// closed PRs, which never reopen as the same head, are evidence; an open or missing
+    /// PR may have changed since.
+    pub cached: bool,
+}
+
+impl Prs {
+    fn live(list: Vec<Pr>) -> Self {
+        Prs {
+            list,
+            cached: false,
+        }
+    }
+
+    fn tag(&self) -> &'static str {
+        if self.cached { " (cached)" } else { "" }
+    }
+}
+
+/// PR state for one repository, or why it is unknown.
+pub type PrState = std::result::Result<Prs, String>;
 
 fn github_repo(url: &str) -> Option<String> {
     let name = url
@@ -491,71 +520,76 @@ fn github_repo(url: &str) -> Option<String> {
     .then(|| name.to_owned())
 }
 
-fn lookup_prs(root: &Path, lookup: impl FnOnce(&str) -> Result<Vec<Pr>>) -> Result<Vec<Pr>> {
+fn lookup_prs(root: &Path, lookup: impl FnOnce(&str) -> Result<Prs>) -> Result<Prs> {
     let remote = git(root, &["remote", "get-url", "origin"])?;
     let repo =
         github_repo(&String::from_utf8_lossy(&remote.stdout)).context("origin is not on GitHub")?;
     lookup(&repo)
 }
 
-/// One `gh pr list` per GitHub repository per run, however many worktrees ask.
+/// One GitHub lookup per repository per run, however many worktrees ask.
 #[derive(Default)]
 pub struct PrCache {
-    by_repo: BTreeMap<String, std::result::Result<Vec<Pr>, String>>,
+    by_repo: BTreeMap<String, PrState>,
+    retries: u32,
+    cached: Vec<(String, Duration)>,
 }
 
 impl PrCache {
     /// Every PR of the repository `root`'s origin names, or why they are unknown.
     /// `GROVE_GH_PRS` names a file of `gh pr list --json` output to read instead, for any
     /// repository — a test seam like `GROVE_PS_FIXTURE`, deliberately undocumented.
-    pub fn for_root(&mut self, root: &Path) -> std::result::Result<Vec<Pr>, String> {
+    pub fn for_root(&mut self, root: &Path) -> PrState {
         if let Some(fixture) = std::env::var_os("GROVE_GH_PRS").filter(|p| !p.is_empty()) {
             return std::fs::read(&fixture)
                 .map_err(|e| format!("gh unavailable ({e})"))
-                .and_then(|text| serde_json::from_slice(&text).map_err(|e| e.to_string()));
+                .and_then(|text| serde_json::from_slice(&text).map_err(|e| e.to_string()))
+                .map(Prs::live);
         }
         lookup_prs(root, |repo| {
-            self.by_repo
-                .entry(repo.to_owned())
-                .or_insert_with(|| github_prs(repo).map_err(|e| e.to_string()))
-                .clone()
-                .map_err(anyhow::Error::msg)
+            if !self.by_repo.contains_key(repo) {
+                let outcome = crate::github::pull_requests(repo);
+                self.retries += outcome.retries;
+                if let Some(age) = outcome.cached_age {
+                    self.cached.push((repo.to_owned(), age));
+                }
+                let state = outcome.prs.map(|list| Prs {
+                    list,
+                    cached: outcome.cached_age.is_some(),
+                });
+                self.by_repo.insert(repo.to_owned(), state);
+            }
+            self.by_repo[repo].clone().map_err(anyhow::Error::msg)
         })
         .map_err(|e| e.to_string())
     }
-}
 
-fn github_prs(repo: &str) -> Result<Vec<Pr>> {
-    let out = Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "all",
-            "--limit",
-            "4000",
-            "--json",
-            "number,state,headRefName,headRefOid,isCrossRepository",
-        ])
-        .output()
-        .context("gh unavailable")?;
-    if !out.status.success() {
-        bail!("gh failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    /// One line saying GitHub needed retries or PR state came from the on-disk copy.
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.retries > 0 {
+            parts.push(format!(
+                "{} GitHub request{} retried",
+                self.retries,
+                if self.retries == 1 { "" } else { "s" }
+            ));
+        }
+        for (repo, age) in &self.cached {
+            parts.push(format!(
+                "PR state for {repo} cached {} ago, so only merged/closed PRs count",
+                crate::github::human_age(*age)
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("github: {}", parts.join("; ")))
     }
-    let prs: Vec<Pr> = serde_json::from_slice(&out.stdout)?;
-    Ok(prs)
 }
 
-fn pr_eligibility(
-    path: &Path,
-    prs: &std::result::Result<Vec<Pr>, String>,
-) -> std::result::Result<(), String> {
+fn pr_eligibility(path: &Path, prs: &PrState) -> std::result::Result<(), String> {
     let check = || -> Result<()> {
         let prs = prs
             .as_ref()
             .map_err(|e| anyhow::anyhow!("pr state unknown ({e})"))?;
+        let tag = prs.tag();
         let branch = git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
         let branches = if branch.status.success() {
             branch
@@ -570,18 +604,19 @@ fn pr_eligibility(
         }
         let names = String::from_utf8_lossy(&branches.stdout);
         let matching: Vec<_> = prs
+            .list
             .iter()
             .filter(|pr| names.lines().any(|name| name == pr.head_ref_name))
             .collect();
         if let Some(pr) = matching.iter().find(|pr| pr.state == "OPEN") {
-            bail!("pr #{} open", pr.number);
+            bail!("pr #{} open{tag}", pr.number);
         }
         let closed: Vec<_> = matching
             .iter()
             .filter(|pr| pr.state == "MERGED" || pr.state == "CLOSED")
             .collect();
         if closed.is_empty() {
-            bail!("no merged/closed PR");
+            bail!("no merged/closed PR{tag}");
         }
         let reachable = git(path, &["rev-list", "-n1", "HEAD", "--not", "--remotes"])?;
         if reachable.status.success() && reachable.stdout.is_empty() {
@@ -608,13 +643,11 @@ fn pr_eligibility(
 /// A branch name alone is not enough: it may be reused for new work after an old PR
 /// closed. Err says why there is none. A detached HEAD has no branch to match and is
 /// never done by this measure.
-pub fn pr_done(
-    path: &Path,
-    prs: &std::result::Result<Vec<Pr>, String>,
-) -> std::result::Result<String, String> {
+pub fn pr_done(path: &Path, prs: &PrState) -> std::result::Result<String, String> {
     let prs = prs
         .as_ref()
         .map_err(|e| format!("pr state unknown ({e})"))?;
+    let tag = prs.tag();
     let branch =
         git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|e| e.to_string())?;
     if !branch.status.success() {
@@ -622,18 +655,19 @@ pub fn pr_done(
     }
     let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
     let matching: Vec<_> = prs
+        .list
         .iter()
         .filter(|pr| pr.head_ref_name == branch && !pr.is_cross_repository)
         .collect();
     if let Some(pr) = matching.iter().find(|pr| pr.state == "OPEN") {
-        return Err(format!("pr #{} open", pr.number));
+        return Err(format!("pr #{} open{tag}", pr.number));
     }
     let finished: Vec<_> = matching
         .iter()
         .filter(|pr| pr.state == "MERGED" || pr.state == "CLOSED")
         .collect();
     if finished.is_empty() {
-        return Err("no merged/closed PR".to_owned());
+        return Err(format!("no merged/closed PR{tag}"));
     }
     for pr in &finished {
         let covered = git(
@@ -729,8 +763,8 @@ mod pr_tests {
         command(repo, &["init", "--bare", remote.to_str().unwrap()]);
         command(repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
         command(repo, &["push", "origin", "topic"]);
-        let prs = |state: &str, oid: &str| -> std::result::Result<Vec<Pr>, String> {
-            Ok(serde_json::from_value(serde_json::json!([{"number":42,"state":state,"headRefName":"topic","headRefOid":oid}])).unwrap())
+        let prs = |state: &str, oid: &str| -> PrState {
+            Ok(Prs::live(serde_json::from_value(serde_json::json!([{"number":42,"state":state,"headRefName":"topic","headRefOid":oid}])).unwrap()))
         };
         assert!(pr_eligibility(repo, &prs("CLOSED", &head)).is_ok());
         assert!(
@@ -740,7 +774,7 @@ mod pr_tests {
             )
             .is_ok()
         );
-        assert!(pr_eligibility(repo, &Ok(Vec::new())).is_err());
+        assert!(pr_eligibility(repo, &Ok(Prs::live(Vec::new()))).is_err());
         assert!(pr_eligibility(repo, &prs("MERGED", &head)).is_ok());
         assert!(
             pr_eligibility(repo, &prs("OPEN", &head))
@@ -757,7 +791,7 @@ mod pr_tests {
         assert!(pr_eligibility(repo, &prs("CLOSED", &descendant)).is_ok());
         command(repo, &["branch", "second", &local]);
         let mut mixed = prs("CLOSED", &descendant).unwrap();
-        mixed.push(Pr {
+        mixed.list.push(Pr {
             number: 43,
             state: "OPEN".into(),
             head_ref_name: "second".into(),
@@ -786,6 +820,7 @@ mod pr_tests {
         assert_eq!(
             lookup_prs(repo, |_| prs("CLOSED", &local).map_err(anyhow::Error::msg))
                 .unwrap()
+                .list
                 .len(),
             1
         );
@@ -800,8 +835,8 @@ mod pr_tests {
         command(repo, &["config", "user.name", "Test"]);
         command(repo, &["commit", "--allow-empty", "-m", "base"]);
         let head = command(repo, &["rev-parse", "HEAD"]);
-        let prs = |state: &str, oid: &str, fork: bool| -> std::result::Result<Vec<Pr>, String> {
-            Ok(serde_json::from_value(serde_json::json!([{"number":7,"state":state,"headRefName":"topic","headRefOid":oid,"isCrossRepository":fork}])).unwrap())
+        let prs = |state: &str, oid: &str, fork: bool| -> PrState {
+            Ok(Prs::live(serde_json::from_value(serde_json::json!([{"number":7,"state":state,"headRefName":"topic","headRefOid":oid,"isCrossRepository":fork}])).unwrap()))
         };
         assert_eq!(
             pr_done(repo, &prs("MERGED", &head, false)).as_deref(),
@@ -821,6 +856,26 @@ mod pr_tests {
         assert_eq!(
             pr_done(repo, &prs("MERGED", &head, false)).unwrap_err(),
             "commits since pr #7 merged"
+        );
+        let cached = |state: &str, oid: &str| -> PrState {
+            prs(state, oid, false).map(|p| Prs { cached: true, ..p })
+        };
+        let tip = command(repo, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            pr_done(repo, &cached("MERGED", &tip)).as_deref(),
+            Ok("pr #7 merged")
+        );
+        assert_eq!(
+            pr_done(repo, &cached("OPEN", &tip)).unwrap_err(),
+            "pr #7 open (cached)"
+        );
+        let none = Ok(Prs {
+            list: Vec::new(),
+            cached: true,
+        });
+        assert_eq!(
+            pr_done(repo, &none).unwrap_err(),
+            "no merged/closed PR (cached)"
         );
     }
 

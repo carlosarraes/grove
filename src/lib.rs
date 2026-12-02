@@ -5,6 +5,7 @@ pub mod done;
 pub mod exposure;
 pub mod footprint;
 pub mod free;
+pub mod github;
 pub mod health;
 pub mod instance;
 pub mod last_up;

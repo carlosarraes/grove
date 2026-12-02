@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::clean::{Pr, PrCache, pr_done};
+use crate::clean::{PrCache, PrState, pr_done};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,7 +51,7 @@ struct ProjectThreads {
 pub struct Evidence {
     threads: BTreeMap<PathBuf, Result<ProjectThreads, String>>,
     prs: PrCache,
-    prs_by_root: BTreeMap<PathBuf, Result<Vec<Pr>, String>>,
+    prs_by_root: BTreeMap<PathBuf, PrState>,
 }
 
 impl Evidence {
@@ -88,7 +88,7 @@ impl Evidence {
         })
     }
 
-    pub fn prs(&mut self, root: &Path) -> &Result<Vec<Pr>, String> {
+    pub fn prs(&mut self, root: &Path) -> &PrState {
         let prs = &mut self.prs;
         self.prs_by_root
             .entry(root.to_owned())
@@ -127,6 +127,7 @@ impl Evidence {
         if let Some(first) = gh.first() {
             lines.push(format!("{first}; merged/closed PRs not checked there"));
         }
+        lines.extend(self.prs.summary());
         lines
     }
 

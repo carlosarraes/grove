@@ -9820,6 +9820,241 @@ fn clean_defaults_to_dry_run_and_skips_no_upstream() {
     }
 }
 
+/// A `gh` on PATH that fails its first `fails` calls with `stderr`, then prints one
+/// GraphQL page naming `prs`. The main checkout's origin becomes acme/widgets on GitHub.
+struct StubGh {
+    dir: std::path::PathBuf,
+}
+
+impl StubGh {
+    fn new(cli: &Cli, fails: u32, stderr: &str, prs: &[(&Path, &str)]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = cli.state.path().to_path_buf();
+        common::git(
+            &cli.fx.main,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/widgets.git",
+            ],
+        );
+        let nodes: Vec<serde_json::Value> = prs
+            .iter()
+            .enumerate()
+            .map(|(i, (worktree, state))| {
+                serde_json::json!({
+                    "number": i + 1,
+                    "state": state,
+                    "headRefName": worktree.file_name().unwrap().to_str().unwrap(),
+                    "headRefOid": common::git(worktree, &["rev-parse", "HEAD"]).trim(),
+                    "isCrossRepository": false,
+                    "updatedAt": "2026-12-01T00:00:00Z",
+                })
+            })
+            .collect();
+        let page = serde_json::json!({"data": {"repository": {"pullRequests": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+        }}}});
+        std::fs::write(dir.join("gh-page.json"), page.to_string()).unwrap();
+        std::fs::write(dir.join("gh-stderr"), format!("{stderr}\n")).unwrap();
+        let script = format!(
+            "#!/bin/sh\nd='{}'\nn=$(( $(cat \"$d/gh-calls\" 2>/dev/null || echo 0) + 1 ))\necho $n > \"$d/gh-calls\"\nif [ $n -le {fails} ]; then cat \"$d/gh-stderr\" >&2; exit 1; fi\ncat \"$d/gh-page.json\"\n",
+            dir.display()
+        );
+        std::fs::write(dir.join("gh"), script).unwrap();
+        std::fs::set_permissions(dir.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        StubGh { dir }
+    }
+
+    fn calls(&self) -> u32 {
+        std::fs::read_to_string(self.dir.join("gh-calls")).map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    fn cache_home(&self) -> String {
+        self.dir.join("xdg-cache").to_string_lossy().into_owned()
+    }
+
+    fn cache_file(&self) -> std::path::PathBuf {
+        self.dir.join("xdg-cache/grove/prs/acme__widgets.json")
+    }
+
+    fn seed_cache(&self, age_secs: u64, prs: &[(&Path, &str)]) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let prs: Vec<serde_json::Value> = prs
+            .iter()
+            .enumerate()
+            .map(|(i, (worktree, state))| {
+                serde_json::json!({
+                    "number": i + 1,
+                    "state": state,
+                    "headRefName": worktree.file_name().unwrap().to_str().unwrap(),
+                    "headRefOid": common::git(worktree, &["rev-parse", "HEAD"]).trim(),
+                    "isCrossRepository": false,
+                })
+            })
+            .collect();
+        let file = self.cache_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let snapshot = serde_json::json!({"fetched_at": now - age_secs, "prs": prs});
+        std::fs::write(file, snapshot.to_string()).unwrap();
+    }
+
+    fn clean(&self, cli: &Cli) -> (String, String) {
+        let cache = self.cache_home();
+        let env = [
+            ("GROVE_GH_PRS", ""),
+            ("GROVE_GH_RETRY_BASE_MS", "1"),
+            ("XDG_CACHE_HOME", cache.as_str()),
+        ];
+        let out = cli
+            .run_env(&cli.fx.main, &env, &["clean", "--min-age", "0"])
+            .success();
+        let output = out.get_output();
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+fn line_of(out: &str, slug: &str) -> String {
+    out.lines()
+        .find(|l| l.contains(slug))
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
+const GATEWAY_TIMEOUT: &str = "gh: HTTP 504: Gateway Timeout (https://api.github.com/graphql)";
+
+#[test]
+fn clean_retries_github_5xx_and_caches_the_pr_state_it_gets() {
+    let cli = Cli::new();
+    let merged = clean_linked(&cli, "merged_branch", false);
+    let open = clean_linked(&cli, "open_branch", false);
+    let gh = StubGh::new(
+        &cli,
+        2,
+        GATEWAY_TIMEOUT,
+        &[(&merged, "MERGED"), (&open, "OPEN")],
+    );
+
+    let (out, err) = gh.clean(&cli);
+    assert_eq!(gh.calls(), 3, "{err}");
+    let retries: Vec<_> = err.lines().filter(|l| l.contains("retry")).collect();
+    assert_eq!(retries.len(), 2, "{err}");
+    assert!(
+        retries[0].starts_with(
+            "grove clean: gh pr list for acme/widgets failed (HTTP 504), retry 1/3 in "
+        ),
+        "{err}"
+    );
+    assert!(retries[1].contains("retry 2/3"), "{err}");
+    assert!(
+        line_of(&out, "merged_branch").contains("would free"),
+        "{out}"
+    );
+    assert!(line_of(&out, "open_branch").contains("pr #2 open"), "{out}");
+    assert!(!out.contains("(cached)"), "{out}");
+    assert!(out.contains("github: 2 GitHub requests retried"), "{out}");
+
+    let cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(gh.cache_file()).expect("cache written"))
+            .expect("cache is JSON");
+    assert!(cache["fetched_at"].as_u64().is_some(), "{cache}");
+    assert_eq!(cache["prs"].as_array().unwrap().len(), 2, "{cache}");
+
+    // The next run asks only for what changed since and merges it into the cache.
+    let (out, err) = gh.clean(&cli);
+    assert_eq!(gh.calls(), 4, "{err}");
+    assert!(
+        line_of(&out, "merged_branch").contains("would free"),
+        "{out}"
+    );
+    let cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(gh.cache_file()).unwrap()).unwrap();
+    assert_eq!(cache["prs"].as_array().unwrap().len(), 2, "{cache}");
+    assert_eq!(cache["watermark"], "2026-12-01T00:00:00Z", "{cache}");
+}
+
+#[test]
+fn clean_falls_back_to_a_fresh_pr_cache_trusting_only_merged_and_closed() {
+    let cli = Cli::new();
+    let merged = clean_linked(&cli, "merged_branch", false);
+    let open = clean_linked(&cli, "open_branch", false);
+    let _missing = clean_linked(&cli, "missing_branch", false);
+    let gh = StubGh::new(&cli, 99, GATEWAY_TIMEOUT, &[]);
+    gh.seed_cache(3600, &[(&merged, "MERGED"), (&open, "OPEN")]);
+
+    let (out, err) = gh.clean(&cli);
+    assert_eq!(gh.calls(), 4, "{err}");
+    assert!(
+        err.contains(
+            "grove clean: GitHub unavailable for acme/widgets (HTTP 504); using PR state cached 1h ago"
+        ),
+        "{err}"
+    );
+    assert!(
+        line_of(&out, "merged_branch").contains("would free"),
+        "{out}"
+    );
+    assert!(
+        line_of(&out, "open_branch").contains("pr #2 open (cached)"),
+        "{out}"
+    );
+    assert!(
+        line_of(&out, "missing_branch").contains("no merged/closed PR (cached)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("PR state for acme/widgets cached 1h ago, so only merged/closed PRs count"),
+        "{out}"
+    );
+}
+
+#[test]
+fn clean_keeps_everything_when_github_fails_and_the_cache_is_missing_or_old() {
+    let cli = Cli::new();
+    let merged = clean_linked(&cli, "merged_branch", false);
+    let gh = StubGh::new(&cli, 99, GATEWAY_TIMEOUT, &[]);
+    for seed in [None, Some(48 * 3600)] {
+        if let Some(age) = seed {
+            gh.seed_cache(age, &[(&merged, "MERGED")]);
+        }
+        let (out, err) = gh.clean(&cli);
+        assert!(
+            line_of(&out, "merged_branch").contains("pr state unknown (gh failed: HTTP 504)"),
+            "{out}"
+        );
+        assert_eq!(err.matches("retry").count(), 3, "{err}");
+        assert!(!err.contains("using PR state cached"), "{err}");
+    }
+}
+
+#[test]
+fn clean_does_not_retry_a_gh_authentication_failure() {
+    let cli = Cli::new();
+    let merged = clean_linked(&cli, "merged_branch", false);
+    let gh = StubGh::new(
+        &cli,
+        99,
+        "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+        &[],
+    );
+    gh.seed_cache(60, &[(&merged, "MERGED")]);
+    let (out, err) = gh.clean(&cli);
+    assert_eq!(gh.calls(), 1, "{err}");
+    assert!(!err.contains("retry"), "{err}");
+    assert!(
+        line_of(&out, "merged_branch").contains("pr state unknown (gh authentication failed)"),
+        "{out}"
+    );
+}
+
 #[test]
 fn clean_yes_removes_worktree_and_releases_registry() {
     let cli = Cli::new();

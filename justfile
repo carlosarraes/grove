@@ -5,18 +5,14 @@ install_dir := env_var("HOME") / ".local/bin"
 
 default: build
 
-# Carlos's Mac is an install-only host for this tool.
+# The Darwin builder is the mac (Carloss-MacBook-Air). mact was removed
+# from the fleet on Nov 23 and must not be used.
 [private]
 assert-build-host:
     #!/usr/bin/env bash
     set -euo pipefail
-    case "$(hostname -s)" in
-        Carloss-MacBook-Air|Carloss-MacBook-Air.*)
-            echo "error: do not compile grove on mac; run just sync mac mact" >&2
-            exit 1;;
-    esac
     if [[ -e "$HOME/.config/grove/no-build" ]]; then
-        echo "error: compilation disabled on this host; run just sync mac mact" >&2
+        echo "error: compilation disabled on this host; build on the mac (just sync <host> mac)" >&2
         exit 1
     fi
 
@@ -28,8 +24,9 @@ build: assert-build-host
     @echo "Installed {{install_dir}}/{{binary}}"
 
 # Build on a separate host, then atomically install on the destination.
+# Darwin builds run on the mac. Example: `just sync mbp mac` or `just sync mac mac`.
 [positional-arguments]
-sync host="mac" builder="mact":
+sync host="mac" builder="mac":
     #!/usr/bin/env bash
     set -euo pipefail
     sync_host="$1"
@@ -40,17 +37,11 @@ sync host="mac" builder="mact":
             exit 1
         fi
     done
-    if [[ "$build_host" == mac ]]; then
-        echo "error: mac is an install-only host; use mact as the builder" >&2
+    if [[ "$sync_host" == mact || "$build_host" == mact ]]; then
+        echo "error: mact was removed from the fleet on Nov 23; build on the mac instead (just sync ${sync_host/mact/mac} mac)" >&2
         exit 1
     fi
     ssh_options=(-o BatchMode=yes -o ControlPath=none -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2)
-    builder_name=$(ssh "${ssh_options[@]}" "$build_host" 'hostname -s')
-    case "$builder_name" in
-        Carloss-MacBook-Air|Carloss-MacBook-Air.*)
-            echo "error: Carlos's Mac is an install-only host; use mact as the builder" >&2
-            exit 1;;
-    esac
     builder_platform=$(ssh "${ssh_options[@]}" "$build_host" 'uname -sm')
     destination_platform=$(ssh "${ssh_options[@]}" "$sync_host" 'uname -sm')
     if [[ "$builder_platform" != "$destination_platform" ]]; then
